@@ -98,8 +98,9 @@ ERROR_SIGNATURES: list[dict[str, Any]] = [
         "key": "python-alias",
         "re": re.compile(r"WindowsApps\\+python|cannot be accessed by the system", re.I),
         "title": "Use the real Python path on Windows",
-        "rule": "- **Windows Python**: Never call the `WindowsApps\\python.exe` alias. Use `py` or the real "
-                "interpreter path (find it once with `py -0p`) for every Python command.",
+        "rule": "- **Windows Python**: Never call the `WindowsApps\\python.exe` Store alias (it is often first on PATH "
+                "and fails). Run `where.exe python` once and always use the first path that is **not** under "
+                "`WindowsApps` (e.g. `%LOCALAPPDATA%\\Python\\bin\\python.exe`); `py` may not be installed.",
         "cover": ["windowsapps"],
     },
     {
