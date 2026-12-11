@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency local telemetry & workspace collectors for AGY Dashboard.
+Reads only local Antigravity CLI transcripts, skill manifests, sanitized MCP
+server metadata (never secrets/env/headers), and git status across local repos.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+GEMINI_DIR = HOME / ".gemini"
+BRAIN_DIR = GEMINI_DIR / "antigravity-cli" / "brain"
+CLI_LOG_DIR = GEMINI_DIR / "antigravity-cli" / "log"
+MCP_CONFIG_PATH = GEMINI_DIR / "config" / "mcp_config.json"
+PLUGINS_DIR = GEMINI_DIR / "config" / "plugins"
+KNOWLEDGE_DIR = HOME / "knowledge"
+QUOTA_CONFIG_PATH = KNOWLEDGE_DIR / "scripts" / "quota_budget_config.json"
+
+TIER_WEIGHTS = {
+    "Argon (Pro)": 1.00,
+    "Carbon (Flash)": 0.25,
+    "Hydrogen (Flash-Lite)": 0.08,
+    "Claude / GPT Pool": 0.00,  # Separate quota pool from Gemini
+    "Image-Gen": 0.50,
+}
+
+DEFAULT_QUOTA = {
+    "rolling_5h_credit_limit": 22.03,
+    "daily_24h_credit_limit": 88.12,
+    "weekly_7d_credit_limit": 634.40,
+    "warn_threshold_pct": 70.0,
+    "critical_threshold_pct": 85.0,
+    "history": [],
+}
+
+SLASH_COMMANDS = [
+    ("/grill-me", "Interview me through design decisions one question at a time", "/grill-me let's design our v2 architecture"),
+    ("/plan", "Create a step-by-step plan before editing any code", "/plan refactor the auth module"),
+    ("/boost", "Deep thinking & rigorous verification for hard problems", "/boost audit our database RLS policies"),
+    ("/teamwork", "Coordinate parallel agents on a multi-file build", "/teamwork build modules A, B, and C in parallel"),
+    ("/goal", "Autonomous run until a clear finish condition is met", "/goal get all unit tests passing"),
+    ("/compact", "Summarize conversation context to reduce token bloat", "/compact"),
+    ("/learn", "Persist a correction or preference for future sessions", "/learn always run tests before committing"),
+    ("/schedule", "Set a one-shot timer or recurring cron prompt", "/schedule check build status in 20 minutes"),
+    ("/update", "Update docs/knowledge, log usage & sync settings", "/update"),
+    ("/wrapup", "Verify build health, write handover & check git status", "/wrapup"),
+]
+
+CATEGORY_RULES: list[tuple[str, list[str]]] = [
+    ("Security & Cyber", [
+        "security", "pentest", "red-team", "audit", "vuln", "xss", "sql-injection",
+        "idor", "owasp", "threat", "malware", "reverse-engineer", "firmware",
+        "ffuf", "burp", "metasploit", "shodan", "wireshark", "secrets", "gdpr",
+        "pci", "compliance", "hardening", "privilege-escalation", "auth", "stride",
+        "differential-review", "zeroize", "sast", "semgrep", "mitre", "cve",
+    ]),
+    ("Flutter & Mobile", [
+        "flutter", "dart", "android", "ios", "swift", "xcode", "expo", "react-native",
+        "mobile", "revenuecat", "rc-", "app-store", "play-billing", "kotlin", "hig-",
+        "adb", "emulator",
+    ]),
+    ("Cloud, DevOps & Containers", [
+        "docker", "podman", "k8s", "kubernetes", "terraform", "aws", "azure", "gcp",
+        "cloud", "helm", "istio", "linkerd", "gitops", "prometheus", "grafana",
+        "ci-cd", "cicd", "github-actions", "gitlab", "vercel", "cloudflare", "vps",
+        "linux", "bash", "powershell", "windows", "tmux", "ssh", "deploy", "devops",
+        "observability", "tracing", "nginx", "container",
+    ]),
+    ("Web & Frontend", [
+        "react", "nextjs", "next.js", "svelte", "vue", "angular", "tailwind", "css",
+        "html", "frontend", "ui-", "ux-", "shadcn", "radix", "design", "glassmorphism",
+        "threejs", "d3", "animation", "gsap", "bento", "a11y", "accessibility",
+        "stitch", "figma", "astro", "shopify", "wordpress", "web-", "chrome", "browser",
+    ]),
+    ("AI, Agents & Prompts", [
+        "agent", "llm", "prompt", "rag", "embedding", "vector", "mcp", "claude",
+        "gemini", "openai", "huggingface", "hf-", "langchain", "langgraph", "crewai",
+        "swarm", "subagent", "memory", "context", "token", "skill", "fal-", "imagen",
+        "voice", "eval", "fine-tun", "ml-", "ai-", "deep-research", "notebooklm",
+    ]),
+    ("Marketing, YouTube & Writing", [
+        "marketing", "youtube", "seo", "copy", "blog", "content", "social", "fb-",
+        "facebook", "twitter", "linkedin", "instagram", "tiktok", "email", "newsletter",
+        "cro", "headline", "pitch", "brand", "writing", "prose", "slide", "ppt",
+        "video", "podcast", "remotion", "thumbnail", "geo-", "aeo",
+    ]),
+    ("Data, Backend & Databases", [
+        "sql", "postgres", "supabase", "database", "db", "redis", "mongo", "prisma",
+        "drizzle", "graphql", "api", "fastapi", "django", "rails", "dotnet", "golang",
+        "rust", "python", "node", "typescript", "java", "kafka", "event", "bigquery",
+        "snowflake", "dbt", "airflow", "pandas", "polars", "matplotlib", "warehouse",
+        "stripe", "payment", "backend",
+    ]),
+    ("Testing & QA", [
+        "test", "tdd", "playwright", "cypress", "selenium", "pytest", "jest", "vitest",
+        "qa", "debug", "e2e", "load-test", "k6", "fuzz", "verification", "benchmark",
+        "performance", "profil",
+    ]),
+    ("Workflow, Git & Docs", [
+        "git", "github", "pr-", "commit", "merge", "okf", "doc", "readme", "wiki",
+        "plan", "review", "refactor", "clean", "wrapup", "changelog", "issue",
+        "jira", "linear", "notion", "obsidian", "slack", "diary", "conductor",
+    ]),
+]
+
+
+def mask_home(path_str: str) -> str:
+    """Replace local user home directory with '~' for clean cross-platform display."""
+    home_fwd = str(HOME).replace("\\", "/")
+    s = str(path_str).replace("\\", "/")
+    if s.lower().startswith(home_fwd.lower()):
+        return "~" + s[len(home_fwd):]
+    return s
+
+
+def parse_iso_ts(ts_str: str) -> datetime.datetime | None:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def map_model_to_tier(model_name: str) -> str:
+    low = (model_name or "").lower()
+    if any(k in low for k in ("claude", "sonnet", "opus", "gpt")):
+        return "Claude / GPT Pool"
+    if "hydrogen" in low or "flash_lite" in low or "flash-lite" in low:
+        return "Hydrogen (Flash-Lite)"
+    if "carbon" in low or ("flash" in low and "lite" not in low):
+        return "Carbon (Flash)"
+    if "image" in low:
+        return "Image-Gen"
+    return "Argon (Pro)"
+
+
+def pretty_model_name(raw: str) -> str:
+    if not raw:
+        return "Unknown"
+    low = raw.lower()
+    if "neon" in low:
+        return "Gemini 4 Neon"
+    if "argon" in low:
+        return "Gemini 4 Argon"
+    if "carbon" in low:
+        return "Gemini 4 Carbon"
+    if "hydrogen" in low:
+        return "Gemini 4 Hydrogen"
+    if "opus" in low:
+        return "Claude Opus"
+    if "sonnet" in low:
+        return "Claude Sonnet"
+    return raw
+
+
+def detect_active_model() -> str:
+    if CLI_LOG_DIR.exists():
+        logs = sorted(CLI_LOG_DIR.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for lp in logs[:2]:
+            try:
+                lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                for line in reversed(lines):
+                    m = re.search(r'Propagating selected model override to backend: label="([^"]+)"', line)
+                    if m:
+                        return m.group(1)
+            except Exception:
+                pass
+    return "Gemini 4 Argon"
+
+
+def load_quota_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_QUOTA)
+    if QUOTA_CONFIG_PATH.exists():
+        try:
+            data = json.loads(QUOTA_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
+            cfg.update(data)
+        except Exception:
+            pass
+    return cfg
+
+
+def extract_user_request(content: str) -> str:
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+    text = m.group(1).strip() if m else content.strip()
+    text = re.sub(r"\s+", " ", text)
+    return text[:110] + ("..." if len(text) > 110 else "")
+
+
+def recommend_model_for_session(title: str, prompts: list[str], primary_model: str, credits: float, turns: int) -> dict[str, Any]:
+    """Efficiency Coach: analyze session workload and estimate potential credit savings."""
+    blob = f"{title} {' '.join(prompts)}".lower()
+    tier = map_model_to_tier(primary_model)
+
+    if tier in ("Carbon (Flash)", "Hydrogen (Flash-Lite)", "Claude / GPT Pool"):
+        return {
+            "recommended": f"{pretty_model_name(primary_model)} (already efficient)",
+            "reason": "Using a lighter tier or separate quota pool.",
+            "savings_cr": 0.0,
+            "efficiency": "optimal",
+        }
+
+    is_multimodal = any(k in blob for k in ("video", "mp4", "audio", "thumbnail", "storyboard", "screenshot", "image", "visual", "b-roll"))
+    is_quick_ops = any(k in blob for k in ("sync", "wrapup", "catch me up", "status", "check", "git status", "compact")) and turns <= 8
+    is_pure_code = any(k in blob for k in ("flutter", "dart", "python", "html", "css", "javascript", "typescript", "sql", "refactor", "test", "bug", "fix", "dashboard", "script", "api", "docker", "podman"))
+    is_docs = any(k in blob for k in ("docs", "readme", "markdown", "playbook", "guide", "document", "okf", "blog", "copy", "script"))
+
+    if is_multimodal and not is_pure_code:
+        return {
+            "recommended": "Gemini 4 Argon / Neon (optimal)",
+            "reason": "Native multimodal perception is best suited for video/visual QA.",
+            "savings_cr": 0.0,
+            "efficiency": "optimal",
+        }
+    if is_quick_ops:
+        return {
+            "recommended": "Gemini 4 Hydrogen (0.08x)",
+            "reason": "Quick sync/ops task — ~12× lighter credit spend.",
+            "savings_cr": round(credits * 0.92, 2),
+            "efficiency": "save-high",
+        }
+    if is_pure_code and credits >= 3.0:
+        return {
+            "recommended": "Gemini 4 Carbon (0.25x) or Claude Sonnet",
+            "reason": "Pure code/scripting — 4× lighter on Carbon or offloads to separate Claude pool.",
+            "savings_cr": round(credits * 0.75, 2),
+            "efficiency": "save-high",
+        }
+    if is_docs or is_pure_code:
+        return {
+            "recommended": "Gemini 4 Carbon (0.25x)",
+            "reason": "Docs, HTML, or scripting — ~75% fewer Gemini credits.",
+            "savings_cr": round(credits * 0.75, 2),
+            "efficiency": "save-med",
+        }
+    if credits >= 5.0:
+        return {
+            "recommended": "Gemini 4 Carbon (0.25x)",
+            "reason": "Long text session — Carbon stretches your 5-hour burst window 4×.",
+            "savings_cr": round(credits * 0.75, 2),
+            "efficiency": "save-med",
+        }
+    return {
+        "recommended": f"{pretty_model_name(primary_model)} (good fit)",
+        "reason": "Short or exploratory session with modest credit footprint.",
+        "savings_cr": 0.0,
+        "efficiency": "optimal",
+    }
+
+
+def collect_transcript_telemetry() -> dict[str, Any]:
+    """
+    Single-pass scan over recent Antigravity transcripts to compute:
+      - Rolling 5h / 24h / 7d windows
+      - 7-day daily bar chart
+      - 7-day model breakdown
+      - Active session Context Window & /compact meter
+      - Last 15 sessions (Recent Tasks Monitor + Efficiency Coach)
+      - Top Tools & Loop Detector
+      - Skill Usage Analytics (which SKILL.md files were actually read)
+    """
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    cutoff_5h = now_utc - datetime.timedelta(hours=5)
+    cutoff_24h = now_utc - datetime.timedelta(hours=24)
+    cutoff_7d = now_utc - datetime.timedelta(days=7)
+    cutoff_30d = now_utc - datetime.timedelta(days=30)
+
+    today_local = datetime.datetime.now().astimezone().date()
+    daily_7d: dict[str, dict[str, Any]] = {}
+    for offset in range(6, -1, -1):
+        d = today_local - datetime.timedelta(days=offset)
+        daily_7d[d.isoformat()] = {
+            "date": d.isoformat(),
+            "label": d.strftime("%a %m/%d"),
+            "turns": 0,
+            "tokens": 0,
+            "credits": 0.0,
+        }
+
+    windows = {
+        "5h": {"turns": 0, "tokens": 0, "credits": 0.0},
+        "24h": {"turns": 0, "tokens": 0, "credits": 0.0},
+        "7d": {"turns": 0, "tokens": 0, "credits": 0.0},
+    }
+
+    model_breakdown: dict[str, dict[str, Any]] = {}
+    tool_counts_7d: Counter[str] = Counter()
+    skill_usage: dict[str, dict[str, Any]] = {}
+    sessions: list[dict[str, Any]] = []
+    loop_alerts: list[dict[str, Any]] = []
+
+    if BRAIN_DIR.exists():
+        conv_dirs = [
+            d for d in BRAIN_DIR.iterdir()
+            if d.is_dir() and len(d.name) == 36
+        ]
+        # Sort by most recently modified transcript
+        scored_convs: list[tuple[float, Path, Path]] = []
+        for cdir in conv_dirs:
+            tp = cdir / ".system_generated" / "logs" / "transcript.jsonl"
+            if not tp.exists():
+                tp = cdir / ".system_generated" / "logs" / "transcript_full.jsonl"
+            if not tp.exists():
+                continue
+            try:
+                mt = tp.stat().st_mtime
+            except Exception:
+                continue
+            if datetime.datetime.fromtimestamp(mt, tz=datetime.timezone.utc) < cutoff_30d:
+                continue
+            scored_convs.append((mt, cdir, tp))
+
+        scored_convs.sort(key=lambda x: x[0], reverse=True)
+
+        for mtime, cdir, tp in scored_convs[:40]:
+            prompts: list[str] = []
+            s_turns = 0
+            s_tools = 0
+            s_in_tok = 0
+            s_cache_tok = 0
+            s_out_tok = 0
+            s_credits = 0.0
+            s_models: Counter[str] = Counter()
+            s_first_dt: datetime.datetime | None = None
+            s_last_dt: datetime.datetime | None = None
+            last_turn_ctx = 0
+            last_turn_fresh = 0
+            last_turn_cache = 0
+            prev_tool = ""
+            consec_tool = 0
+            max_consec_tool = ("", 0)
+            had_7d = False
+
+            try:
+                with tp.open("r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+
+                        dt = parse_iso_ts(str(obj.get("created_at", "")))
+                        if dt:
+                            if s_first_dt is None or dt < s_first_dt:
+                                s_first_dt = dt
+                            if s_last_dt is None or dt > s_last_dt:
+                                s_last_dt = dt
+
+                        stype = obj.get("type", "")
+                        if stype == "USER_INPUT":
+                            req = extract_user_request(str(obj.get("content", "") or ""))
+                            if req and not req.startswith("/compact"):
+                                prompts.append(req)
+                            continue
+
+                        if stype != "PLANNER_RESPONSE":
+                            continue
+
+                        s_turns += 1
+                        raw_model = str(obj.get("model") or "")
+                        p_model = pretty_model_name(raw_model) if raw_model else "Gemini 4 Argon"
+                        s_models[p_model] += 1
+                        tier = map_model_to_tier(raw_model or p_model)
+                        weight = TIER_WEIGHTS.get(tier, 1.0)
+
+                        # Real API token counters for accurate token/cache/context breakdown
+                        if "input_tokens" in obj or "output_tokens" in obj:
+                            in_t = int(obj.get("input_tokens") or 0)
+                            cache_t = int(obj.get("cache_read_tokens") or 0)
+                            out_t = int(obj.get("output_tokens") or 0)
+                            last_turn_ctx = in_t + cache_t
+                            last_turn_fresh = in_t
+                            last_turn_cache = cache_t
+                        else:
+                            in_t = 0
+                            cache_t = 0
+                            out_t = 0
+
+                        # Calibrated credit units (matches log_model_usage.py 22.03 / 88.12 / 634.4 ceilings)
+                        content = str(obj.get("content", "") or "")
+                        thinking = str(obj.get("thinking", "") or "")
+                        tcalls_raw = obj.get("tool_calls") or []
+                        cal_chars = len(content) + len(thinking) + len(json.dumps(tcalls_raw))
+                        cal_toks = int(cal_chars / 4)
+                        if in_t == 0 and out_t == 0:
+                            out_t = int(len(content) / 4)
+                            in_t = max(0, cal_toks - out_t)
+                            last_turn_ctx = max(last_turn_ctx, cal_toks)
+
+                        turn_cr = (cal_toks / 10_000.0) * weight
+                        eff_tok = cal_toks
+                        s_in_tok += in_t
+                        s_cache_tok += cache_t
+                        s_out_tok += out_t
+                        s_credits += turn_cr
+
+                        tcalls = obj.get("tool_calls") or []
+                        s_tools += len(tcalls)
+                        for tc in tcalls:
+                            fn = str(tc.get("name") or tc.get("function", {}).get("name") or "unknown")
+                            if dt and dt >= cutoff_7d:
+                                tool_counts_7d[fn] += 1
+
+                            # Loop detector
+                            if fn == prev_tool:
+                                consec_tool += 1
+                            else:
+                                prev_tool = fn
+                                consec_tool = 1
+                            if consec_tool > max_consec_tool[1]:
+                                max_consec_tool = (fn, consec_tool)
+
+                            # Detect SKILL.md reads for Skill Usage Analytics
+                            if fn == "read_file":
+                                args_str = json.dumps(tc.get("args") or tc.get("arguments") or "")
+                                m_sk = re.search(r"skills[/\\]+([A-Za-z0-9._-]+)[/\\]+SKILL\.md", args_str, re.I)
+                                if m_sk:
+                                    sk_slug = m_sk.group(1).lower()
+                                    rec = skill_usage.setdefault(sk_slug, {"count": 0, "last_used": ""})
+                                    rec["count"] += 1
+                                    if dt:
+                                        iso_d = dt.astimezone().strftime("%Y-%m-%d %H:%M")
+                                        if iso_d > rec["last_used"]:
+                                            rec["last_used"] = iso_d
+
+                        # Rolling windows & 7d breakdown
+                        if dt and dt >= cutoff_7d:
+                            had_7d = True
+                            windows["7d"]["turns"] += 1
+                            windows["7d"]["tokens"] += eff_tok
+                            windows["7d"]["credits"] += turn_cr
+
+                            mb = model_breakdown.setdefault(p_model, {
+                                "model": p_model,
+                                "tier": tier,
+                                "turns": 0,
+                                "input_tokens": 0,
+                                "cache_tokens": 0,
+                                "output_tokens": 0,
+                                "credits": 0.0,
+                            })
+                            mb["turns"] += 1
+                            mb["input_tokens"] += in_t
+                            mb["cache_tokens"] += cache_t
+                            mb["output_tokens"] += out_t
+                            mb["credits"] += turn_cr
+
+                            lkey = dt.astimezone().date().isoformat()
+                            if lkey in daily_7d:
+                                daily_7d[lkey]["turns"] += 1
+                                daily_7d[lkey]["tokens"] += eff_tok
+                                daily_7d[lkey]["credits"] += turn_cr
+
+                            if dt >= cutoff_24h:
+                                windows["24h"]["turns"] += 1
+                                windows["24h"]["tokens"] += eff_tok
+                                windows["24h"]["credits"] += turn_cr
+                            if dt >= cutoff_5h:
+                                windows["5h"]["turns"] += 1
+                                windows["5h"]["tokens"] += eff_tok
+                                windows["5h"]["credits"] += turn_cr
+            except Exception:
+                continue
+
+            if s_turns == 0:
+                continue
+
+            primary_model = s_models.most_common(1)[0][0] if s_models else "Unknown"
+            title = prompts[0] if prompts else f"Session {cdir.name[:8]}"
+            latest_prompt = prompts[-1] if prompts else ""
+            total_in = s_in_tok + s_cache_tok
+            cache_hit_pct = round((s_cache_tok / total_in) * 100.0, 1) if total_in > 0 else 0.0
+            is_active = (now_utc - (s_last_dt or now_utc)).total_seconds() <= 600
+            age_mins = int((now_utc - (s_last_dt or now_utc)).total_seconds() // 60)
+
+            coach = recommend_model_for_session(title, prompts[-4:], primary_model, s_credits, s_turns)
+
+            if max_consec_tool[1] >= 6 and had_7d:
+                loop_alerts.append({
+                    "session_id": cdir.name[:8],
+                    "title": title,
+                    "tool": max_consec_tool[0],
+                    "streak": max_consec_tool[1],
+                })
+
+            sessions.append({
+                "id": cdir.name[:8],
+                "title": title,
+                "latest_prompt": latest_prompt,
+                "active": is_active,
+                "age_mins": age_mins,
+                "updated_at": (s_last_dt or now_utc).astimezone().strftime("%Y-%m-%d %H:%M"),
+                "primary_model": primary_model,
+                "tier": map_model_to_tier(primary_model),
+                "turns": s_turns,
+                "tools": s_tools,
+                "input_tokens": s_in_tok,
+                "cache_tokens": s_cache_tok,
+                "output_tokens": s_out_tok,
+                "cache_hit_pct": cache_hit_pct,
+                "credits": round(s_credits, 2),
+                "last_turn_ctx": last_turn_ctx,
+                "last_turn_fresh": last_turn_fresh,
+                "last_turn_cache": last_turn_cache,
+                "coach": coach,
+                "had_7d": had_7d,
+            })
+
+    for k in windows:
+        windows[k]["credits"] = round(windows[k]["credits"], 2)
+
+    daily_list = []
+    for d in daily_7d.values():
+        d["credits"] = round(d["credits"], 2)
+        daily_list.append(d)
+
+    model_list = []
+    for m in model_breakdown.values():
+        m["credits"] = round(m["credits"], 2)
+        model_list.append(m)
+    model_list.sort(key=lambda x: x["credits"], reverse=True)
+
+    # Context /compact meter from most recent session
+    active_ctx = None
+    if sessions:
+        top_s = sessions[0]
+        ctx_tok = top_s["last_turn_ctx"]
+        # Soft practical threshold where /compact pays off strongly (~120K-150K)
+        soft_limit = 150_000
+        pct = min(100.0, round((ctx_tok / soft_limit) * 100.0, 1)) if soft_limit else 0.0
+        status = "critical" if ctx_tok >= 120_000 else ("warn" if ctx_tok >= 65_000 else "healthy")
+        active_ctx = {
+            "session_id": top_s["id"],
+            "title": top_s["title"],
+            "context_tokens": ctx_tok,
+            "fresh_tokens": top_s["last_turn_fresh"],
+            "cache_tokens": top_s["last_turn_cache"],
+            "soft_limit": soft_limit,
+            "pct": pct,
+            "status": status,
+            "advice": (
+                "Run /compact now — context is heavy and inflating every turn."
+                if status == "critical"
+                else (
+                    "Getting warm — consider /compact after your current step."
+                    if status == "warn"
+                    else "Lean & fast — plenty of headroom before /compact is needed."
+                )
+            ),
+        }
+
+    total_potential_savings = round(
+        sum(s["coach"]["savings_cr"] for s in sessions if s["had_7d"]), 2
+    )
+
+    return {
+        "windows": windows,
+        "daily_7d": daily_list,
+        "model_breakdown": model_list,
+        "sessions": sessions[:15],
+        "active_convs_7d": sum(1 for s in sessions if s["had_7d"]),
+        "active_ctx": active_ctx,
+        "total_potential_savings_7d": total_potential_savings,
+        "top_tools": [{"tool": k, "count": v} for k, v in tool_counts_7d.most_common(12)],
+        "loop_alerts": loop_alerts[:5],
+        "skill_usage": skill_usage,
+    }
+
+
+def parse_history_rows(raw_rows: list[str]) -> list[dict[str, Any]]:
+    parsed: list[dict[str, Any]] = []
+    for row in raw_rows:
+        parts = [p.strip() for p in row.strip().strip("|").split("|")]
+        if len(parts) < 8:
+            continue
+
+        def clean(s: str) -> str:
+            return re.sub(r"[`*]", "", s).strip()
+
+        m_cr = re.search(r"([0-9]+(?:\.[0-9]+)?)", clean(parts[7]))
+        parsed.append({
+            "timestamp": clean(parts[0]),
+            "task": clean(parts[1]),
+            "model": clean(parts[2]),
+            "tier": clean(parts[3]),
+            "turns": int(re.sub(r"[^0-9]", "", clean(parts[4])) or "0"),
+            "tools": int(re.sub(r"[^0-9]", "", clean(parts[5])) or "0"),
+            "tokens": int(re.sub(r"[^0-9]", "", clean(parts[6])) or "0"),
+            "credits": float(m_cr.group(1)) if m_cr else 0.0,
+            "recommended": clean(parts[9]) if len(parts) > 9 else "",
+        })
+    parsed.reverse()
+    return parsed
+
+
+def parse_skill_md(path: Path) -> tuple[dict[str, str], str]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    except Exception:
+        return {}, ""
+    meta: dict[str, str] = {}
+    body = text
+    if text.startswith("---"):
+        lines = text.splitlines()
+        end_idx = next((i for i in range(1, min(len(lines), 80)) if lines[i].strip() == "---"), None)
+        if end_idx is not None:
+            body = "\n".join(lines[end_idx + 1:]).strip()
+            cur_k = None
+            cur_v: list[str] = []
+            for raw in lines[1:end_idx]:
+                m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw)
+                if m and not raw.startswith((" ", "\t")):
+                    if cur_k:
+                        meta[cur_k] = " ".join(cur_v).strip().strip('"').strip("'")
+                    cur_k = m.group(1).lower()
+                    v = m.group(2).strip()
+                    cur_v = [] if v in ("|", ">", "|-", ">-") else [v]
+                elif cur_k and raw.startswith((" ", "\t")):
+                    cur_v.append(raw.strip())
+            if cur_k:
+                meta[cur_k] = " ".join(cur_v).strip().strip('"').strip("'")
+    return meta, body
+
+
+def categorize_skill(name: str, desc: str, plugin: str = "") -> str:
+    hay = f"{name} {desc} {plugin}".lower()
+    for cat, kws in CATEGORY_RULES:
+        if any(kw in hay for kw in kws):
+            return cat
+    return "Other"
+
+
+def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    sources = [
+        ("Personal", 1, GEMINI_DIR / "config" / "skills", "flat"),
+        ("Plugin", 2, PLUGINS_DIR, "plugin"),
+        ("Curated CLI", 3, GEMINI_DIR / "antigravity-cli" / "skills", "flat"),
+        ("Community Pack", 4, GEMINI_DIR / "skills", "flat"),
+    ]
+    by_id: dict[str, dict[str, Any]] = {}
+
+    for src_label, prio, base_dir, mode in sources:
+        if not base_dir.exists():
+            continue
+        files: list[tuple[Path, str]] = []
+        if mode == "flat":
+            for c in sorted(base_dir.iterdir()):
+                if c.is_dir() and (c / "SKILL.md").exists():
+                    files.append((c / "SKILL.md", ""))
+        else:
+            for pdir in sorted(base_dir.iterdir()):
+                if not pdir.is_dir():
+                    continue
+                sub = pdir / "skills"
+                if sub.exists():
+                    for c in sorted(sub.iterdir()):
+                        if c.is_dir() and (c / "SKILL.md").exists():
+                            files.append((c / "SKILL.md", pdir.name))
+                if (pdir / "SKILL.md").exists():
+                    files.append((pdir / "SKILL.md", pdir.name))
+
+        for md_path, plugin_name in files:
+            folder = md_path.parent.name
+            slug = folder.lower()
+            meta, body = parse_skill_md(md_path)
+            name = meta.get("name") or folder
+            desc = meta.get("description", "").strip()
+            if not desc:
+                for para in body.split("\n\n"):
+                    p = para.strip()
+                    if p and not p.startswith("#") and not p.startswith("```"):
+                        desc = re.sub(r"\s+", " ", p)[:220]
+                        break
+            desc = desc or "No description provided in SKILL.md."
+
+            headings = []
+            for ln in body.splitlines():
+                mh = re.match(r"^#{1,3}\s+(.+)$", ln.strip())
+                if mh:
+                    h = re.sub(r"[`*_\[\]]", "", mh.group(1)).strip()
+                    if h and len(h) <= 70 and h not in headings:
+                        headings.append(h)
+                if len(headings) >= 8:
+                    break
+
+            preview = re.sub(r"\n{3,}", "\n\n", body.strip())
+            if len(preview) > 850:
+                preview = preview[:850].rsplit(" ", 1)[0] + "..."
+
+            uinfo = skill_usage.get(slug, {"count": 0, "last_used": ""})
+            rec = {
+                "id": folder,
+                "name": name,
+                "desc": desc,
+                "source": src_label,
+                "plugin": plugin_name,
+                "priority": prio,
+                "recommended": src_label in ("Personal", "Plugin", "Curated CLI") or uinfo["count"] > 0,
+                "category": categorize_skill(name, desc, plugin_name),
+                "headings": headings,
+                "preview": preview,
+                "path": str(md_path).replace("\\", "/"),
+                "path_masked": mask_home(str(md_path)),
+                "used_count": uinfo["count"],
+                "last_used": uinfo["last_used"],
+            }
+            if slug not in by_id:
+                by_id[slug] = rec
+
+    items = list(by_id.values())
+    items.sort(key=lambda x: (-x["used_count"], x["priority"], x["name"].lower()))
+    return items
+
+
+def collect_mcp_and_plugins() -> dict[str, Any]:
+    mcp_servers: list[dict[str, Any]] = []
+    if MCP_CONFIG_PATH.exists():
+        try:
+            data = json.loads(MCP_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
+            for name, cfg in sorted(data.get("mcpServers", {}).items()):
+                if not isinstance(cfg, dict):
+                    continue
+                disabled = bool(cfg.get("disabled", False))
+                if "url" in cfg or "serverUrl" in cfg:
+                    transport = "HTTP / Remote MCP"
+                elif "command" in cfg:
+                    transport = f"Local CLI ({Path(str(cfg.get('command', ''))).name})"
+                else:
+                    transport = "Configured"
+                mcp_servers.append({"name": name, "enabled": not disabled, "transport": transport})
+        except Exception:
+            pass
+
+    plugins: list[dict[str, Any]] = []
+    if PLUGINS_DIR.exists():
+        for pdir in sorted(PLUGINS_DIR.iterdir()):
+            if not pdir.is_dir():
+                continue
+            sc = 0
+            sub = pdir / "skills"
+            if sub.exists():
+                sc = sum(1 for c in sub.iterdir() if c.is_dir() and (c / "SKILL.md").exists())
+            if (pdir / "SKILL.md").exists():
+                sc += 1
+            plugins.append({
+                "name": pdir.name,
+                "skills": sc,
+                "has_rules": (pdir / "rules").exists(),
+            })
+    return {"mcp_servers": mcp_servers, "plugins": plugins}
+
+
+def check_git_repo(repo_dir: Path) -> dict[str, Any] | None:
+    if not (repo_dir / ".git").exists():
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain", "--branch"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+        )
+        if res.returncode != 0:
+            return None
+        lines = res.stdout.splitlines()
+        branch = "unknown"
+        ahead = 0
+        behind = 0
+        if lines and lines[0].startswith("##"):
+            bline = lines[0][2:].strip()
+            branch = bline.split("...")[0].strip()
+            m_ah = re.search(r"ahead (\d+)", bline)
+            m_bh = re.search(r"behind (\d+)", bline)
+            if m_ah:
+                ahead = int(m_ah.group(1))
+            if m_bh:
+                behind = int(m_bh.group(1))
+        dirty = sum(1 for ln in lines[1:] if ln.strip())
+        return {
+            "name": repo_dir.name,
+            "path": str(repo_dir).replace("\\", "/"),
+            "path_masked": mask_home(str(repo_dir)),
+            "branch": branch,
+            "dirty": dirty,
+            "ahead": ahead,
+            "behind": behind,
+            "clean": dirty == 0 and ahead == 0,
+        }
+    except Exception:
+        return None
+
+
+def collect_git_health() -> list[dict[str, Any]]:
+    candidates: list[Path] = []
+    for root in [KNOWLEDGE_DIR, HOME / "agy-workspace"]:
+        if root.exists() and (root / ".git").exists():
+            candidates.append(root)
+
+    for parent in [HOME / "source" / "repos", HOME / "repos", HOME / "projects", HOME / "dev"]:
+        if parent.exists() and parent.is_dir():
+            for child in sorted(parent.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if child.is_dir() and (child / ".git").exists():
+                    candidates.append(child)
+                if len(candidates) >= 24:
+                    break
+
+    seen: set[str] = set()
+    results: list[dict[str, Any]] = []
+    for c in candidates:
+        key = str(c.resolve()).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        info = check_git_repo(c)
+        if info:
+            results.append(info)
+
+    # Sort dirty / unpushed repos first so action items float to top
+    results.sort(key=lambda r: (0 if r["dirty"] > 0 else (1 if r["ahead"] > 0 else 2), r["name"].lower()))
+    return results
+
+
+def build_dashboard_payload() -> dict[str, Any]:
+    cfg = load_quota_config()
+    active_model = detect_active_model()
+    telem = collect_transcript_telemetry()
+    skills = collect_skills(telem["skill_usage"])
+    mcp_plugins = collect_mcp_and_plugins()
+    git_repos = collect_git_health()
+    history = parse_history_rows(cfg.get("history", []))
+
+    limits = {
+        "5h": float(cfg.get("rolling_5h_credit_limit", 22.03)),
+        "24h": float(cfg.get("daily_24h_credit_limit", 88.12)),
+        "7d": float(cfg.get("weekly_7d_credit_limit", 634.4)),
+    }
+    warn_pct = float(cfg.get("warn_threshold_pct", 70.0))
+    crit_pct = float(cfg.get("critical_threshold_pct", 85.0))
+
+    window_cards = []
+    for key, label, sub in [
+        ("5h", "Rolling 5-Hour Window", "Burst Quota"),
+        ("24h", "Rolling 24-Hour Window", "Daily Quota"),
+        ("7d", "Rolling 7-Day Window", "Weekly Quota"),
+    ]:
+        used = float(telem["windows"][key]["credits"])
+        lim = limits[key]
+        pct = round((used / lim) * 100.0, 1) if lim > 0 else 0.0
+        status = "critical" if pct >= crit_pct else ("warn" if pct >= warn_pct else "healthy")
+        window_cards.append({
+            "key": key,
+            "label": label,
+            "sub": sub,
+            "used": round(used, 2),
+            "limit": round(lim, 2),
+            "remaining": round(max(0.0, lim - used), 2),
+            "pct": pct,
+            "turns": telem["windows"][key]["turns"],
+            "tokens": telem["windows"][key]["tokens"],
+            "status": status,
+        })
+
+    return {
+        "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "active_model": active_model,
+        "active_tier": map_model_to_tier(active_model),
+        "warn_pct": warn_pct,
+        "windows": window_cards,
+        "daily_7d": telem["daily_7d"],
+        "model_breakdown": telem["model_breakdown"],
+        "sessions": telem["sessions"],
+        "active_convs_7d": telem["active_convs_7d"],
+        "active_ctx": telem["active_ctx"],
+        "total_potential_savings_7d": telem["total_potential_savings_7d"],
+        "top_tools": telem["top_tools"],
+        "loop_alerts": telem["loop_alerts"],
+        "history": history,
+        "skills": skills,
+        "skills_used_count": sum(1 for s in skills if s["used_count"] > 0),
+        "slash_commands": SLASH_COMMANDS,
+        "mcp_servers": mcp_plugins["mcp_servers"],
+        "plugins": mcp_plugins["plugins"],
+        "git_repos": git_repos,
+        "dirty_repos_count": sum(1 for r in git_repos if not r["clean"]),
+    }
