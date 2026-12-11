@@ -16,6 +16,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import coach
+
 HOME = Path.home()
 GEMINI_DIR = HOME / ".gemini"
 BRAIN_DIR = GEMINI_DIR / "antigravity-cli" / "brain"
@@ -24,6 +26,8 @@ MCP_CONFIG_PATH = GEMINI_DIR / "config" / "mcp_config.json"
 PLUGINS_DIR = GEMINI_DIR / "config" / "plugins"
 KNOWLEDGE_DIR = HOME / "knowledge"
 QUOTA_CONFIG_PATH = KNOWLEDGE_DIR / "scripts" / "quota_budget_config.json"
+GEMINI_MD_PATH = GEMINI_DIR / "config" / "GEMINI.md"  # read-only, never returned in payload
+COACH_LOOKBACK_DAYS = 14
 
 TIER_WEIGHTS = {
     "Argon (Pro)": 1.00,
@@ -276,6 +280,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
     cutoff_24h = now_utc - datetime.timedelta(hours=24)
     cutoff_7d = now_utc - datetime.timedelta(days=7)
     cutoff_30d = now_utc - datetime.timedelta(days=30)
+    cutoff_coach = now_utc - datetime.timedelta(days=COACH_LOOKBACK_DAYS)
 
     today_local = datetime.datetime.now().astimezone().date()
     daily_7d: dict[str, dict[str, Any]] = {}
@@ -342,6 +347,15 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             consec_tool = 0
             max_consec_tool = ("", 0)
             had_7d = False
+            # Coach Playbook signals
+            corrections: list[dict[str, str]] = []
+            error_sigs: Counter[str] = Counter()
+            theme_text: list[str] = []
+            cmd_text: list[str] = []
+            s_tool_names: Counter[str] = Counter()
+            s_skills_loaded: set[str] = set()
+            ctx_peak = 0
+            compacted = False
 
             try:
                 with tp.open("r", encoding="utf-8", errors="ignore") as f:
@@ -363,8 +377,21 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                         stype = obj.get("type", "")
                         if stype == "USER_INPUT":
                             req = extract_user_request(str(obj.get("content", "") or ""))
-                            if req and not req.startswith("/compact"):
+                            if req.startswith("/compact"):
+                                compacted = True
+                            elif req:
+                                if prompts and coach.is_correction(req):
+                                    corrections.append({
+                                        "text": mask_home(re.sub(r"\s+", " ", req))[:160],
+                                        "theme": coach.correction_theme(req),
+                                    })
                                 prompts.append(req)
+                                theme_text.append(req[:600])
+                            continue
+
+                        if stype == "GENERIC":
+                            for sig in coach.error_signatures(str(obj.get("content", "") or "")):
+                                error_sigs[sig] += 1
                             continue
 
                         if stype != "PLANNER_RESPONSE":
@@ -383,6 +410,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                             cache_t = int(obj.get("cache_read_tokens") or 0)
                             out_t = int(obj.get("output_tokens") or 0)
                             last_turn_ctx = in_t + cache_t
+                            ctx_peak = max(ctx_peak, last_turn_ctx)
                             last_turn_fresh = in_t
                             last_turn_cache = cache_t
                         else:
@@ -414,6 +442,13 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                             fn = str(tc.get("name") or tc.get("function", {}).get("name") or "unknown")
                             if dt and dt >= cutoff_7d:
                                 tool_counts_7d[fn] += 1
+                            s_tool_names[fn] += 1
+                            if fn == "run_command":
+                                cargs = tc.get("args") or tc.get("arguments") or {}
+                                if isinstance(cargs, str):
+                                    cmd_text.append(cargs[:300])
+                                elif isinstance(cargs, dict):
+                                    cmd_text.append(str(cargs.get("CommandLine", ""))[:300])
 
                             # Loop detector
                             if fn == prev_tool:
@@ -430,6 +465,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                                 m_sk = re.search(r"skills[/\\]+([A-Za-z0-9._-]+)[/\\]+SKILL\.md", args_str, re.I)
                                 if m_sk:
                                     sk_slug = m_sk.group(1).lower()
+                                    s_skills_loaded.add(sk_slug)
                                     rec = skill_usage.setdefault(sk_slug, {"count": 0, "last_used": ""})
                                     rec["count"] += 1
                                     if dt:
@@ -487,7 +523,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             is_active = (now_utc - (s_last_dt or now_utc)).total_seconds() <= 600
             age_mins = int((now_utc - (s_last_dt or now_utc)).total_seconds() // 60)
 
-            coach = recommend_model_for_session(title, prompts[-4:], primary_model, s_credits, s_turns)
+            model_coach = recommend_model_for_session(title, prompts[-4:], primary_model, s_credits, s_turns)
 
             if max_consec_tool[1] >= 6 and had_7d:
                 loop_alerts.append({
@@ -516,8 +552,19 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                 "last_turn_ctx": last_turn_ctx,
                 "last_turn_fresh": last_turn_fresh,
                 "last_turn_cache": last_turn_cache,
-                "coach": coach,
+                "coach": model_coach,
                 "had_7d": had_7d,
+                "in_coach_window": bool(s_last_dt and s_last_dt >= cutoff_coach),
+                "signals": {
+                    "corrections": corrections,
+                    "error_sigs": dict(error_sigs),
+                    "max_streak": max_consec_tool,
+                    "themes": sorted(coach.detect_themes("\n".join(theme_text), "\n".join(cmd_text))),
+                    "skills_loaded": sorted(s_skills_loaded),
+                    "ctx_peak": ctx_peak,
+                    "compacted": compacted,
+                    "top_tools": [t for t, _ in s_tool_names.most_common(5)],
+                },
             })
 
     for k in windows:
@@ -572,6 +619,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
         "daily_7d": daily_list,
         "model_breakdown": model_list,
         "sessions": sessions[:15],
+        "coach_sessions": [s for s in sessions if s["in_coach_window"]],
         "active_convs_7d": sum(1 for s in sessions if s["had_7d"]),
         "active_ctx": active_ctx,
         "total_potential_savings_7d": total_potential_savings,
@@ -843,6 +891,20 @@ def build_dashboard_payload() -> dict[str, Any]:
     git_repos = collect_git_health()
     history = parse_history_rows(cfg.get("history", []))
 
+    # ---- Smart Rules & Skills Coach (local heuristics, GEMINI.md read-only) ----
+    gemini_md_text = ""
+    try:
+        if GEMINI_MD_PATH.exists():
+            gemini_md_text = GEMINI_MD_PATH.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        gemini_md_text = ""
+    playbook = coach.build_coach_playbook(telem["coach_sessions"], skills, gemini_md_text)
+    for s in telem["sessions"]:
+        s["skill_hints"] = coach.session_skill_hints(s, skills)
+    for s in telem["sessions"]:
+        s.pop("signals", None)  # raw signals stay server-side
+    del gemini_md_text
+
     limits = {
         "5h": float(cfg.get("rolling_5h_credit_limit", 22.03)),
         "24h": float(cfg.get("daily_24h_credit_limit", 88.12)),
@@ -888,6 +950,10 @@ def build_dashboard_payload() -> dict[str, Any]:
         "total_potential_savings_7d": telem["total_potential_savings_7d"],
         "top_tools": telem["top_tools"],
         "loop_alerts": telem["loop_alerts"],
+        "coach_playbook": playbook,
+        "coach_stats": coach.coach_stats(playbook),
+        "coach_lookback_days": COACH_LOOKBACK_DAYS,
+        "coach_sessions_scanned": len(telem["coach_sessions"]),
         "history": history,
         "skills": skills,
         "skills_used_count": sum(1 for s in skills if s["used_count"] > 0),

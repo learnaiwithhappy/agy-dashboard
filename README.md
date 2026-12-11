@@ -17,6 +17,8 @@ Built with Python 3 standard library only (`http.server`, `json`, `pathlib`). No
    * Last **15 sessions** auto-parsed from `~/.gemini/antigravity-cli/brain/*/transcript*.jsonl`.
    * Real token breakdown bar per session (**Fresh Input**, **Cache Read + Cache Hit %**, **Output**).
    * **Model Efficiency Coach** suggesting when a lighter model (`Carbon 0.25x`, `Hydrogen 0.08x`) or a separate quota pool (`Claude`) would save credits.
+   * **🧠 Coach Playbook** — rules and skills worth adding, worked out from your last 14 days of sessions (see below).
+   * **`💡 Try:` skill chips** on each session showing installed skills that matched the work but were never loaded.
 3. **Skills Explorer & Skill Analytics**
    * Searchable, filterable browser across all installed skills (`Personal`, `Plugins`, `Curated CLI`, and `Community Pack`).
    * **Skill Usage Analytics** tracking which skills were actually loaded in your recent sessions (`Used X×`) vs. unused skills.
@@ -51,10 +53,30 @@ Then open **http://127.0.0.1:8765/** in your browser.
 
 ---
 
+## Coach Playbook (Rules & Skills Coach)
+
+The Playbook reads your recent sessions with simple local pattern-matching (no AI calls, no extra tokens) and suggests:
+
+| Card | What triggers it |
+|---|---|
+| **📜 Rule — Corrections** | You corrected the agent about the same kind of thing (e.g. "it didn't render") 2+ times across 2+ sessions |
+| **📜 Rule — Retries** | The same shell error type (sandbox permission, Python alias, missing command, traceback, git identity…) shows up 3+ times across 2+ sessions |
+| **📜 Rule — Loops** | One tool was called many times in a row in 2+ sessions |
+| **🧭 Underused Skill** | You worked on a topic (containers, git, video, research…) in 2+ sessions without loading a skill, and a matching skill is already installed |
+| **✨ New Skill** | The same topic came up in 3+ sessions and no installed skill covers it, so you get a starter `SKILL.md` |
+| **⚡ Efficiency** | Sessions went past 150K context without `/compact`, or used a heavier model than they needed |
+
+Each card has **📋 Copy AGY Prompt** (paste it into AGY and it reviews the rule, then saves it with `/learn` or creates the skill), **📝 Copy Markdown** (the raw rule or `SKILL.md` text), and **✓ Applied / ✕ Dismiss** buttons (saved in your browser's `localStorage`).
+
+Rules that already appear in `~/.gemini/config/GEMINI.md` are hidden automatically. The file is only **read**, never written, and its contents never leave the server process.
+
+---
+
 ## Privacy & Security
 * **100% Local:** Binds strictly to `127.0.0.1` (loopback only). Zero telemetry, zero external network requests.
 * **Zero Secrets Read:** Never opens `.mcp_secrets.json` and strips all `env`, `headers`, and `args` values when reading `mcp_config.json`.
-* **Stream-Safe Mode:** Toggle `🎥 Stream-Safe: ON` in the top bar before recording or presenting.
+* **Read-Only Coach:** The Coach Playbook never edits your config. `GEMINI.md` is only checked for overlapping keywords. Quoted corrections are cut to 160 characters and have home paths masked.
+* **Stream-Safe Mode:** Toggle `🎥 Stream-Safe: ON` in the top bar before recording or presenting. It also hides correction quotes and session IDs in Coach cards.
 
 ---
 

@@ -258,6 +258,28 @@
 
   .toast { position: fixed; bottom: 22px; right: 22px; background: var(--accent); color: #fff; padding: 9px 15px; border-radius: 8px; font-size: 0.84rem; font-weight: 600; opacity: 0; transform: translateY(10px); transition: all 0.2s; pointer-events: none; z-index: 200; }
   .toast.show { opacity: 1; transform: translateY(0); }
+
+  /* Coach Playbook */
+  .pb-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; font-size: 0.8rem; color: var(--text-muted); }
+  .pb-controls { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .pb-controls label { font-size: 0.78rem; color: var(--text-muted); display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; cursor: pointer; }
+  .pb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 11px; }
+  .pb-card { background: var(--bg-card); border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 10px; padding: 12px 13px; display: flex; flex-direction: column; gap: 7px; }
+  .pb-card.imp-high { border-left-color: var(--red); }
+  .pb-card.imp-med { border-left-color: var(--amber); }
+  .pb-card.imp-low { border-left-color: var(--green); }
+  .pb-card.is-done { opacity: 0.5; }
+  .pb-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+  .pb-title { font-weight: 700; font-size: 0.9rem; }
+  .pb-head .badge { white-space: nowrap; }
+  .pb-why { font-size: 0.8rem; color: var(--text-muted); }
+  .pb-card details summary { font-size: 0.76rem; color: var(--text-muted); cursor: pointer; }
+  .pb-ev { font-size: 0.76rem; color: var(--text-muted); margin: 5px 0 0; padding-left: 16px; }
+  .pb-md { background: var(--code-bg); border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; font-family: ui-monospace, monospace; font-size: 0.74rem; white-space: pre-wrap; max-height: 120px; overflow-y: auto; color: var(--text-muted); }
+  .pb-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; }
+  .skill-chip { background: var(--cyan-soft); color: var(--cyan); border: 1px solid transparent; border-radius: 999px; font-size: 0.72rem; font-weight: 600; padding: 2px 9px; cursor: pointer; }
+  .skill-chip:hover { border-color: var(--cyan); }
+  .hint-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 0.76rem; color: var(--text-muted); }
 </style>
 </head>
 <body>
@@ -312,6 +334,24 @@
 
   <!-- VIEW 2: RECENT TASKS & EFFICIENCY COACH -->
   <section class="view" id="view-tasks">
+    <div class="panel" style="margin-bottom:16px;" id="playbookPanel">
+      <h2>
+        <span>🧠 Coach Playbook — Rules &amp; Skills to Add</span>
+        <span class="sub" id="pbScope"></span>
+      </h2>
+      <div class="pb-summary" id="pbSummary"></div>
+      <div class="pb-controls">
+        <button class="tab active" data-pbf="all">All</button>
+        <button class="tab" data-pbf="rule">📜 Rules</button>
+        <button class="tab" data-pbf="new_skill">✨ New Skills</button>
+        <button class="tab" data-pbf="underused_skill">🧭 Underused Skills</button>
+        <button class="tab" data-pbf="efficiency">⚡ Efficiency</button>
+        <label><input type="checkbox" id="pbShowDone"> Show dismissed/applied</label>
+        <label><input type="checkbox" id="pbShowCovered"> Show already in GEMINI.md</label>
+      </div>
+      <div class="pb-grid" id="pbGrid"></div>
+    </div>
+
     <div class="panel" style="margin-bottom:16px;">
       <h2>
         <span>🔥 Recent Sessions (Live Token Breakdown + Efficiency Coach)</span>
@@ -596,7 +636,121 @@ function renderOverview() {
 }
 
 /* ---- VIEW 2: RECENT TASKS & EFFICIENCY COACH ---- */
+const PB_KEY = "agy.coach.state";
+let pbState = JSON.parse(localStorage.getItem(PB_KEY) || "{}");
+let pbFilter = "all";
+const PB_KIND = {
+  rule: ["📜 Rule", "b-cli"],
+  new_skill: ["✨ New Skill", "b-plugin"],
+  underused_skill: ["🧭 Underused Skill", "b-used"],
+  efficiency: ["⚡ Efficiency", "b-top"],
+};
+const PB_IMPACT = { high: ["🔴 High", "b-off"], med: ["🟠 Med", "b-top"], low: ["🟢 Low", "b-personal"] };
+
+function savePbState() { localStorage.setItem(PB_KEY, JSON.stringify(pbState)); }
+function setPbState(id, val) {
+  if (pbState[id] === val) delete pbState[id]; else pbState[id] = val;
+  savePbState(); renderPlaybook();
+  showToast(pbState[id] === "applied" ? "Marked as applied ✓" : (pbState[id] === "dismissed" ? "Dismissed" : "Restored"));
+}
+function findSkill(slug) {
+  return (DATA.skills || []).find(s => String(s.id).toLowerCase() === String(slug).toLowerCase());
+}
+function openSkillBySlug(slug) {
+  const sk = findSkill(slug);
+  if (sk) openModal(sk); else showToast(`Skill ${slug} not found`);
+}
+function pbEvidence(card, idx) {
+  // Stream-Safe: never show raw correction quotes, session IDs, or titles
+  return (card.evidence || []).map((e, i) => streamSafe
+    ? `<li>Session #${i + 1}${card.signal === "corrections" ? " — correction (hidden)" : ` — ${esc(e.detail)}`}</li>`
+    : `<li><code>${esc(e.session_id)}</code> ${esc(e.title)} — ${esc(e.detail)}</li>`
+  ).join("");
+}
+function renderPlaybook() {
+  const cards = DATA.coach_playbook || [];
+  const st = DATA.coach_stats || {};
+  const showDone = document.getElementById("pbShowDone").checked;
+  const showCovered = document.getElementById("pbShowCovered").checked;
+  document.getElementById("pbScope").textContent =
+    `Local heuristics · last ${DATA.coach_lookback_days || 14} days · ${DATA.coach_sessions_scanned || 0} sessions scanned`;
+
+  const open = cards.filter(c => !c.already_covered && !pbState[c.id]);
+  document.getElementById("pbSummary").innerHTML = `
+    <span class="badge b-cli">${st.rules || 0} rules</span>
+    <span class="badge b-plugin">${st.new_skills || 0} new-skill ideas</span>
+    <span class="badge b-used">${st.underused || 0} underused skills</span>
+    <span class="badge b-top">${st.efficiency || 0} efficiency habits</span>
+    <span class="badge b-cat">${open.length} open · ${Object.keys(pbState).length} handled · ${st.covered_hidden || 0} already in GEMINI.md</span>`;
+  const hi = open.filter(c => c.impact === "high").length;
+  document.getElementById("navTasksPill").textContent = hi ? `${DATA.sessions.length} · 🧠${hi}` : `${DATA.sessions.length}`;
+
+  const visible = cards.filter(c =>
+    (pbFilter === "all" || c.kind === pbFilter) &&
+    (showCovered || !c.already_covered) &&
+    (showDone || !pbState[c.id])
+  );
+  const grid = document.getElementById("pbGrid");
+  if (!visible.length) {
+    grid.innerHTML = `<p style="color:var(--text-muted);">${cards.length ? "Nothing open in this filter — nice work 🎉" : "No recurring friction found in the last 14 days 🎉"}</p>`;
+    return;
+  }
+  grid.innerHTML = visible.map((c, idx) => {
+    const [kLabel, kCls] = PB_KIND[c.kind] || [c.kind, "b-cat"];
+    const [iLabel, iCls] = PB_IMPACT[c.impact] || [c.impact, "b-cat"];
+    const state = pbState[c.id];
+    return `
+      <div class="pb-card imp-${esc(c.impact)} ${state ? "is-done" : ""}" data-id="${esc(c.id)}">
+        <div class="pb-head">
+          <div class="pb-title">${esc(c.title)}</div>
+          <div class="badges"><span class="badge ${iCls}">${iLabel}</span></div>
+        </div>
+        <div class="badges">
+          <span class="badge ${kCls}">${kLabel}</span>
+          ${c.already_covered ? `<span class="badge b-personal">Already in GEMINI.md</span>` : ""}
+          ${state ? `<span class="badge b-cat">${state === "applied" ? "✓ Applied" : "✕ Dismissed"}</span>` : ""}
+        </div>
+        <div class="pb-why">${esc(c.why)}</div>
+        ${c.skill_desc ? `<div class="pb-why"><i>${esc(c.skill_desc)}</i></div>` : ""}
+        <details><summary>Evidence & proposed ${c.kind === "new_skill" ? "SKILL.md" : "rule"}</summary>
+          <ul class="pb-ev">${pbEvidence(c, idx)}</ul>
+          <div class="pb-md" style="margin-top:6px;">${esc(c.markdown)}</div>
+        </details>
+        <div class="pb-actions">
+          <button class="copy-mini" data-pb-copy="prompt">📋 Copy AGY Prompt</button>
+          <button class="copy-mini" data-pb-copy="md">📝 Copy Markdown</button>
+          ${c.skill_slug ? `<button class="copy-mini" data-pb-skill="${esc(c.skill_slug)}">🧭 Open Skill</button>` : ""}
+          <button class="copy-mini" data-pb-state="applied">${state === "applied" ? "↺ Undo" : "✓ Applied"}</button>
+          <button class="copy-mini" data-pb-state="dismissed">${state === "dismissed" ? "↺ Restore" : "✕ Dismiss"}</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+document.getElementById("pbGrid").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  const cardEl = btn.closest(".pb-card");
+  const card = (DATA.coach_playbook || []).find(c => c.id === cardEl.dataset.id);
+  if (!card) return;
+  if (btn.dataset.pbCopy === "prompt") copyText(card.agy_prompt, "AGY prompt copied — paste it into AGY");
+  else if (btn.dataset.pbCopy === "md") copyText(card.markdown, "Markdown copied");
+  else if (btn.dataset.pbSkill) openSkillBySlug(btn.dataset.pbSkill);
+  else if (btn.dataset.pbState) setPbState(card.id, btn.dataset.pbState);
+});
+document.querySelectorAll("[data-pbf]").forEach(b => b.onclick = () => {
+  pbFilter = b.dataset.pbf;
+  document.querySelectorAll("[data-pbf]").forEach(x => x.classList.toggle("active", x === b));
+  renderPlaybook();
+});
+document.getElementById("pbShowDone").onchange = renderPlaybook;
+document.getElementById("pbShowCovered").onchange = renderPlaybook;
+document.getElementById("sessionsList").addEventListener("click", (e) => {
+  const chip = e.target.closest(".skill-chip");
+  if (chip) openSkillBySlug(chip.dataset.skill);
+});
+
 function renderTasks() {
+  renderPlaybook();
   document.getElementById("sessionsList").innerHTML = DATA.sessions.map((s, idx) => {
     const tot = Math.max(1, s.input_tokens + s.cache_tokens + s.output_tokens);
     const pFresh = Math.round((s.input_tokens / tot) * 100);
@@ -642,6 +796,8 @@ function renderTasks() {
           </div>
           ${s.coach.savings_cr > 0 ? `<span class="badge b-top">Save ~${s.coach.savings_cr.toFixed(2)} cr</span>` : `<span class="badge b-personal">Optimal</span>`}
         </div>
+        ${(s.skill_hints && s.skill_hints.length) ? `
+        <div class="hint-row">💡 Try: ${s.skill_hints.map(h => `<button class="skill-chip" data-skill="${esc(h.slug)}" title="${esc(h.source)} skill — not loaded in this session">${esc(h.slug)}</button>`).join("")}</div>` : ""}
       </div>
     `;
   }).join("") || `<p style="color:var(--text-muted);">No recent Antigravity sessions found.</p>`;
