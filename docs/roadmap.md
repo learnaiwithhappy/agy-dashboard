@@ -39,11 +39,14 @@ Every widget passes the **"So what?" test**:
 - **Read-Only Swarm & Subagent Traces** (`invoke_subagent`, `swarm`, `run_workflow` handoffs with stall & heavy-model research flags).
 - **Session Stories + Search + JSON Export**: 3-line plain-English stories split into *Needs attention* vs. collapsible *Went well ✓*, friction-tag filtering, expandable *Try* chips (hidden on efficient sessions), and Stream-Safe-aware JSON export.
 
-### 🔜 v3.3 — Recommended Skills, Toggles, Packs & Opt-In Audio Briefing
-- Personalized **Recommended for You** row, per-skill enable/disable toggles & Skill Packs (via `v3.1`), context-budget warnings, and opt-in **Gemini Notebook (`nlm`)** inline audio briefings for underused skills.
+### ✅ v3.3 — Recommended Skills, Toggles, Packs & Opt-In Audio Briefing (Shipped)
+- Personalized **Recommended for You** row (3-signal match across recent chats, repos, and Coach friction), per-skill `skills-disabled/` toggles, **1-Click Trim Unused Community Skills**, **Auto Category Packs**, inline category overrides (`skill_categories.json`), context-budget warnings, and opt-in async **Gemini Notebook (`nlm`)** inline audio briefings (`audio_briefing.py`).
 
-### 🔜 v3.4 — Pro Tabs Upgrade (Multi-Repo Hygiene & MCP Insights)
-- Auto-discovered `~/source/repos/*` commit-quality badges, `~/.gitconfig` `includeIf` identity check, **local-only One-Click Commit to Repo** (staged preview + multi-line conventional message via `v3.1`), and sanitized MCP tool counts / last-used telemetry.
+### ✅ v3.4 — Pro Tabs Upgrade (Multi-Repo Hygiene & MCP Insights) (Shipped)
+- Auto-discovered multi-account repos with account filter pills, commit-quality badges, `~/.gitconfig` `includeIf` identity checks, **Manage Scan Folders**, opt-in 5-min cached **GitHub PRs & CI** check (`gh`), **local-only One-Click Commit to Repo** (expandable per-file diffs + safe `git reset --soft HEAD~1` Undo), and sanitized MCP 7d/30d tool counts & schema drawer.
+
+### ✅ v3.0.0 — Onboarding Welcome Guide & Final Release (Shipped)
+- Dismissible 3-step first-run Welcome Card on **Home** (replayable from Glossary), `Gemini 4 Neon` + `Orchestrator` telemetry parity, and full 6-tab Dark/Light + Stream-Safe verification (`54/54` tests passing).
 
 ### 🧭 v4+ — Future Horizon
 - Optional embedded AGY terminal companion, CLI proxy/routing, and remote lab integrations.

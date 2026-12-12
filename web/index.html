@@ -96,6 +96,21 @@
 
       <p id="modalDesc" style="margin-top:10px;font-size:14px;color:var(--text);"></p>
 
+      <div id="modalManageSection" style="margin-top:14px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface-recessed);">
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <label for="modalCategorySelect" class="facet-heading" style="margin:0;">Category:</label>
+            <select id="modalCategorySelect" class="select-field" aria-label="Override skill category"></select>
+            <button type="button" class="btn btn-sm" id="modalSaveCategoryBtn">Save Category</button>
+            <button type="button" class="btn btn-sm" id="modalResetCategoryBtn" hidden>Reset Override</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button type="button" class="btn btn-sm" id="modalToggleSkillBtn">Disable Skill</button>
+            <span class="meter-caption" id="modalReadonlyNote" hidden>Read-only (Plugin / Curated CLI)</span>
+          </div>
+        </div>
+      </div>
+
       <div style="margin-top:16px;">
         <div class="facet-heading">How to trigger in Antigravity</div>
         <div class="session-callout">
@@ -133,6 +148,10 @@
           <p class="so-what" style="margin-bottom:0;">Quick translations for every gauge and term in AGY Dashboard.</p>
         </div>
         <button type="button" class="btn btn-sm" id="glossaryCloseBtn" aria-label="Close glossary">✕ Close</button>
+      </div>
+      <div class="session-callout">
+        <span>Want to revisit the 3-step quick start card on Home?</span>
+        <button type="button" class="btn btn-sm" id="replayWelcomeBtn">Replay Welcome Guide</button>
       </div>
       <div id="glossaryList" class="stack-sm"></div>
     </aside>
@@ -229,6 +248,78 @@
       </div>
       <div id="historyDrawerList" class="stack-sm"></div>
     </aside>
+  </div>
+
+  <!-- Local Commit Modal with Expandable Per-File Diff (v3.4) -->
+  <div class="overlay-backdrop" id="repoCommitModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="commitModalTitle">
+      <div class="panel-head">
+        <div>
+          <h2 id="commitModalTitle" style="font-size:18px;">Local Commit to Repo</h2>
+          <div class="meter-caption mono" id="commitModalMeta" style="margin-top:4px;"></div>
+        </div>
+        <button type="button" class="btn btn-sm" id="commitCloseBtn" aria-label="Close commit modal">✕ Close</button>
+      </div>
+      <div id="commitIdentityBanner" class="session-callout" style="margin-top:10px;"></div>
+
+      <div style="margin-top:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <div class="facet-heading" style="margin:0;">Select Files to Stage (expand to inspect diff)</div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-sm" id="commitSelectAllBtn">Select All</button>
+            <button type="button" class="btn btn-sm" id="commitSelectNoneBtn">Clear</button>
+          </div>
+        </div>
+        <div id="commitFilesList" class="stack-sm"></div>
+      </div>
+
+      <div class="stack-sm" style="margin-top:14px;">
+        <div class="form-row">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <label class="facet-heading" for="commitSubjectInput" style="margin:0;">Conventional Subject</label>
+            <span id="commitQualityHint" class="meter-unit"></span>
+          </div>
+          <input type="text" id="commitSubjectInput" class="input-field" placeholder="feat(scope): concise summary" maxlength="120" />
+        </div>
+        <div class="form-row">
+          <label class="facet-heading" for="commitBodyInput" style="margin:0;">Why &amp; Bulleted Changes (multi-line)</label>
+          <textarea id="commitBodyInput" class="input-field" rows="5" style="resize:vertical;font-family:var(--font-mono);font-size:12px;"></textarea>
+        </div>
+      </div>
+
+      <div class="action-foot" style="justify-content:space-between;margin-top:16px;">
+        <span class="meter-caption">Local <code>git commit</code> only — never pushes automatically.</span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn" id="commitCancelBtn">Cancel</button>
+          <button type="button" class="btn btn-primary" id="commitPreviewBtn">Preview Commit →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manage Extra Repo Scan Folders Modal (v3.4) -->
+  <div class="overlay-backdrop" id="repoRootsModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="rootsModalTitle" style="max-width:560px;">
+      <div class="panel-head">
+        <div>
+          <h2 id="rootsModalTitle" style="font-size:18px;">Manage Repo Scan Folders</h2>
+          <p class="so-what" style="margin-bottom:0;">Add extra parent folders or individual git repositories stored in <code>~/.agy-dashboard/repos_config.json</code>.</p>
+        </div>
+        <button type="button" class="btn btn-sm" id="rootsCloseBtn" aria-label="Close scan folders modal">✕ Close</button>
+      </div>
+      <div style="margin-top:12px;">
+        <div class="facet-heading">Always scanned by default</div>
+        <div id="rootsDefaultList" class="skill-meta-row"></div>
+      </div>
+      <div class="form-row" style="margin-top:14px;">
+        <label class="facet-heading" for="rootsExtraTextarea">Extra scan directories (one per line, supports ~/...)</label>
+        <textarea id="rootsExtraTextarea" class="input-field" rows="5" placeholder="~/work/client-repos" style="resize:vertical;font-family:var(--font-mono);font-size:12px;"></textarea>
+      </div>
+      <div class="action-foot" style="justify-content:flex-end;margin-top:16px;">
+        <button type="button" class="btn" id="rootsCancelBtn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="rootsSaveBtn">Preview &amp; Save →</button>
+      </div>
+    </div>
   </div>
 
   <!-- Floating ⓘ Metric Tooltip -->

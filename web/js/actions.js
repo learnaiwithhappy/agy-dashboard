@@ -18,6 +18,27 @@ export function actionsEnabled() {
   return readActionToken().length > 0;
 }
 
+export function getActionHeaders(extra = {}) {
+  const token = readActionToken();
+  return token ? { "X-AGY-Token": token, ...extra } : { ...extra };
+}
+
+export async function fetchWithToken(path) {
+  const token = readActionToken();
+  if (!token) {
+    throw new Error("Live mode only — start agy_dashboard.py --serve.");
+  }
+  const res = await fetch(path, {
+    headers: { "X-AGY-Token": token },
+    cache: "no-store",
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
 export async function postAction(path, body) {
   const token = readActionToken();
   if (!token) {
@@ -171,6 +192,25 @@ export function openDiffModal(preview, onConfirmApply) {
 
   modal.hidden = false;
   document.getElementById("diffCancelBtn")?.focus();
+}
+
+export async function previewAndApplyAction(actionName, params, toastPrefix = "", onRefresh = null) {
+  try {
+    const prev = await postAction("/api/action/preview", {
+      action: actionName,
+      params: params || {},
+    });
+    openDiffModal(prev, async (confirmedPreview) => {
+      const res = await postAction("/api/action/apply", {
+        preview_id: confirmedPreview.preview_id,
+      });
+      if (onRefresh) await onRefresh();
+      const msg = toastPrefix ? `${toastPrefix} · ${res.summary}` : (res.summary || "Applied change");
+      showUndoToast(msg, res.action_id, onRefresh);
+    });
+  } catch (err) {
+    showToast(err.message || "Could not preview local action");
+  }
 }
 
 export async function applyCoachRuleFlow(cardId, onRefresh) {
@@ -378,14 +418,20 @@ export function closeActionOverlays() {
   const diffModal = document.getElementById("actionDiffModal");
   const calModal = document.getElementById("calibrateModal");
   const histDrawer = document.getElementById("historyDrawer");
+  const commitModal = document.getElementById("repoCommitModal");
+  const rootsModal = document.getElementById("repoRootsModal");
   const wasOpen =
     (diffModal && !diffModal.hidden) ||
     (calModal && !calModal.hidden) ||
-    (histDrawer && !histDrawer.hidden);
+    (histDrawer && !histDrawer.hidden) ||
+    (commitModal && !commitModal.hidden) ||
+    (rootsModal && !rootsModal.hidden);
 
   if (diffModal) diffModal.hidden = true;
   if (calModal) calModal.hidden = true;
   if (histDrawer) histDrawer.hidden = true;
+  if (commitModal) commitModal.hidden = true;
+  if (rootsModal) rootsModal.hidden = true;
 
   if (wasOpen && actionLastFocusEl && typeof actionLastFocusEl.focus === "function") {
     actionLastFocusEl.focus();

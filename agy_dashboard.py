@@ -19,6 +19,7 @@ import re
 import secrets
 import sys
 import threading
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,6 +44,7 @@ CSP_HEADER = (
     "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; "
+    "media-src 'self'; "
     "connect-src 'self'; "
     "object-src 'none'; "
     "base-uri 'self'; "
@@ -70,6 +72,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import actions  # noqa: E402
+import audio_briefing  # noqa: E402
 import collectors  # noqa: E402
 
 
@@ -155,7 +158,13 @@ def resolve_static_asset(request_path: str) -> tuple[str, bytes] | None:
     return STATIC_TYPES[target.suffix.lower()], target.read_bytes()
 
 
-def _build_default_engine() -> tuple[actions.ActionEngine, Callable[[dict[str, Any]], None]]:
+def _build_default_engine() -> tuple[
+    actions.ActionEngine,
+    audio_briefing.AudioBriefingManager,
+    actions.GhStatusCache,
+    Callable[[], list[dict[str, Any]]],
+    Callable[[dict[str, Any]], None],
+]:
     cache_lock = threading.Lock()
     cache: dict[str, dict[str, Any] | None] = {"payload": None}
 
@@ -192,6 +201,27 @@ def _build_default_engine() -> tuple[actions.ActionEngine, Callable[[dict[str, A
             },
         }
 
+    def used_slugs_provider() -> set[str]:
+        pl = get_cached_payload(force_refresh=False)
+        return {
+            str(s.get("id") or "").lower()
+            for s in pl.get("skills", [])
+            if int(s.get("used_count") or 0) > 0 and s.get("id")
+        }
+
+    def repo_lookup(repo_key: str) -> Path | None:
+        key_low = (repo_key or "").strip().lower()
+        if not key_low:
+            return None
+        for force_ref in (False, True):
+            pl = get_cached_payload(force_refresh=force_ref)
+            for r in pl.get("git_repos", []):
+                if str(r.get("name") or "").lower() == key_low or str(r.get("path_masked") or "").lower() == key_low:
+                    p = Path(str(r.get("path") or ""))
+                    if p.exists() and (p / ".git").exists():
+                        return p
+        return None
+
     skill_roots = {
         "Personal": collectors.GEMINI_DIR / "config" / "skills",
         "Plugin": collectors.PLUGINS_DIR,
@@ -204,14 +234,24 @@ def _build_default_engine() -> tuple[actions.ActionEngine, Callable[[dict[str, A
         skill_roots=skill_roots,
         card_lookup=card_lookup,
         usage_provider=usage_provider,
+        used_slugs_provider=used_slugs_provider,
+        repo_lookup=repo_lookup,
     )
-    return engine, set_cached_payload
+    audio_mgr = audio_briefing.AudioBriefingManager(
+        state_dir=collectors.AGY_STATE_DIR,
+        payload_provider=lambda: get_cached_payload(force_refresh=False),
+    )
+    gh_cache = actions.GhStatusCache()
+    return engine, audio_mgr, gh_cache, lambda: get_cached_payload(False).get("git_repos", []), set_cached_payload
 
 
 def make_handler(
     port: int = 8765,
     token: str | None = None,
     engine: actions.ActionEngine | None = None,
+    audio_manager: audio_briefing.AudioBriefingManager | None = None,
+    gh_checker: actions.GhStatusCache | None = None,
+    repos_provider: Callable[[], list[dict[str, Any]]] | None = None,
 ):
     allowed_port = int(port)
     expected_token = secrets.token_urlsafe(32) if token is None else token
@@ -219,9 +259,18 @@ def make_handler(
     allowed_origins = {f"http://127.0.0.1:{allowed_port}", f"http://localhost:{allowed_port}"}
 
     if engine is None:
-        action_engine, update_payload_cache = _build_default_engine()
+        action_engine, default_audio_mgr, default_gh_cache, default_repos_fn, update_payload_cache = _build_default_engine()
+        audio_mgr = audio_manager or default_audio_mgr
+        gh_mgr = gh_checker or default_gh_cache
+        repos_fn = repos_provider or default_repos_fn
     else:
         action_engine = engine
+        audio_mgr = audio_manager or audio_briefing.AudioBriefingManager(
+            state_dir=action_engine.state_dir,
+            payload_provider=lambda: {},
+        )
+        gh_mgr = gh_checker or actions.GhStatusCache()
+        repos_fn = repos_provider or (lambda: [])
         update_payload_cache = lambda _pl: None  # noqa: E731
 
     class DashboardHandler(BaseHTTPRequestHandler):
@@ -275,7 +324,47 @@ def make_handler(
                 self._send_json(200, {"history": action_engine.history(50)})
                 return
 
-            if path in ("/api/action/preview", "/api/action/apply", "/api/action/undo", "/api/action/tip"):
+            if path == "/api/repos/inspect":
+                if not self._check_token():
+                    return
+                qs_raw = self.path.split("?", 1)[1] if "?" in self.path else ""
+                qparams = urllib.parse.parse_qs(qs_raw)
+                repo_key = str((qparams.get("repo") or [""])[0])
+                try:
+                    self._send_json(200, action_engine.inspect_repo_for_commit(repo_key))
+                except actions.ActionError as exc:
+                    self._send_err(exc.status, exc.code, exc.message)
+                return
+
+            if path == "/api/audio/status":
+                if not self._check_token():
+                    return
+                qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                force_chk = "check=1" in qs
+                self._send_json(200, audio_mgr.status(force_auth_check=force_chk))
+                return
+
+            if path.startswith("/api/audio/file/"):
+                sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_site == "cross-site":
+                    self._send_err(403, "cross_site_blocked", "Cross-site media requests are forbidden.")
+                    return
+                fname = path[len("/api/audio/file/"):]
+                audio_asset = audio_mgr.read_audio_file(fname)
+                if audio_asset is None:
+                    self._send(404, "text/plain; charset=utf-8", b"Not Found")
+                else:
+                    self._send(200, audio_asset[0], audio_asset[1])
+                return
+
+            if path in (
+                "/api/action/preview",
+                "/api/action/apply",
+                "/api/action/undo",
+                "/api/action/tip",
+                "/api/audio/generate",
+                "/api/repos/gh_status",
+            ):
                 self._send_err(405, "method_not_allowed", "Use POST for action endpoints.")
                 return
 
@@ -308,7 +397,14 @@ def make_handler(
                 return
 
             path = self.path.split("?", 1)[0]
-            if path not in ("/api/action/preview", "/api/action/apply", "/api/action/undo", "/api/action/tip"):
+            if path not in (
+                "/api/action/preview",
+                "/api/action/apply",
+                "/api/action/undo",
+                "/api/action/tip",
+                "/api/audio/generate",
+                "/api/repos/gh_status",
+            ):
                 self._send_err(404, "not_found", "Unknown POST endpoint.")
                 return
 
@@ -371,6 +467,15 @@ def make_handler(
                         self._send_err(400, "invalid_params", "Tip update requires 'op' string.")
                         return
                     res = action_engine.update_tip_state(op, str(tid), str(day))
+                    self._send_json(200, res)
+                elif path == "/api/audio/generate":
+                    fmt = str(body.get("format") or "brief")
+                    length = str(body.get("length") or "short")
+                    res = audio_mgr.start_generation(fmt=fmt, length=length)
+                    self._send_json(202, res)
+                elif path == "/api/repos/gh_status":
+                    force_gh = bool(body.get("force", False))
+                    res = gh_mgr.check(repos_fn(), force=force_gh)
                     self._send_json(200, res)
                 else:
                     aid = body.get("action_id")

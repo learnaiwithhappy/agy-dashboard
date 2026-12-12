@@ -276,8 +276,12 @@ def _rule_prompt(title: str, why: str, md: str) -> str:
     )
 
 
-def _skill_index(skills: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {str(s.get("id", "")).lower(): s for s in skills}
+def _skill_index(skills: list[dict[str, Any]], include_disabled: bool = False) -> dict[str, dict[str, Any]]:
+    return {
+        str(s.get("id", "")).lower(): s
+        for s in skills
+        if include_disabled or s.get("enabled", True)
+    }
 
 
 def match_installed_skills(theme_key: str, skills_by_id: dict[str, dict[str, Any]], limit: int = 2) -> list[dict[str, Any]]:
@@ -289,14 +293,14 @@ def match_installed_skills(theme_key: str, skills_by_id: dict[str, dict[str, Any
     seen: set[str] = set()
     for slug in theme["skills"]:
         sk = skills_by_id.get(slug)
-        if sk and slug not in seen:
+        if sk and sk.get("enabled", True) and slug not in seen:
             out.append(sk)
             seen.add(slug)
     if len(out) < limit:
         name_kws = [k.strip(" ./") for k in theme["kw"] if len(k.strip(" ./")) >= 4 and " " not in k.strip()]
         cands = []
         for slug, sk in skills_by_id.items():
-            if slug in seen:
+            if slug in seen or not sk.get("enabled", True):
                 continue
             if any(k in slug for k in name_kws):
                 cands.append((SOURCE_PRIORITY.get(sk.get("source", ""), 9), slug, sk))
@@ -342,6 +346,7 @@ def build_coach_playbook(
     sessions: list[dict[str, Any]],
     skills: list[dict[str, Any]],
     gemini_md_text: str = "",
+    mcp_servers: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     sessions: dicts with keys id, title, credits, coach{savings_cr}, and `signals`:
@@ -511,6 +516,47 @@ def build_coach_playbook(
             "evidence": [_ev(s, f"~{s['coach']['savings_cr']} cr savable") for s in pricey[:3]],
             "already_covered": _covered(gem, ["carbon", "pure coding"]),
             "markdown": md, "agy_prompt": _rule_prompt("Model-tier mismatch", why, md), "skill_slug": None,
+        })
+
+    hidden_skills = [s for s in skills if s.get("enabled", True) and s.get("hidden_by_budget")]
+    if hidden_skills:
+        trimmable = sum(
+            1 for s in skills
+            if s.get("enabled", True) and s.get("source") == "Community Pack" and int(s.get("used_count") or 0) == 0
+        )
+        cards.append({
+            "id": "eff-skill-budget",
+            "kind": "efficiency", "signal": "context",
+            "impact": "high" if len(hidden_skills) >= 100 else "med",
+            "title": f"{len(hidden_skills)} active skills are hidden by the prompt budget",
+            "why": (
+                f"Antigravity fits ~250 active skills in its prompt block, leaving {len(hidden_skills)} skills excluded. "
+                f"Trimming {trimmable} unused Community Pack skills frees slots for your core tools."
+            ),
+            "evidence": [{"session_id": "skills", "title": "Skills Library", "detail": f"{len(hidden_skills)} active skills beyond 250-skill budget"}],
+            "already_covered": False,
+            "markdown": "- **Lean Skill Library**: Keep active skills under ~250 by moving unused Community Pack skills to `~/.gemini/skills-disabled/`.",
+            "agy_prompt": "Open the AGY Dashboard Skills tab and click 'Trim Unused Community Skills' to move unused Community Pack skills to skills-disabled/.",
+            "skill_slug": None,
+        })
+
+    unused_mcp = [
+        m for m in (mcp_servers or [])
+        if m.get("enabled") and int(m.get("calls_30d") or 0) == 0
+    ]
+    if unused_mcp:
+        names = ", ".join(m["name"] for m in unused_mcp[:4])
+        cards.append({
+            "id": "eff-unused-mcp",
+            "kind": "efficiency", "signal": "workflows",
+            "impact": "low",
+            "title": f"{len(unused_mcp)} configured MCP server{'s' if len(unused_mcp) != 1 else ''} unused in 30 days",
+            "why": f"You have {names} enabled with 0 calls in 30 days — use MCP tools for live inspections instead of ad-hoc scripts.",
+            "evidence": [{"session_id": "mcp", "title": "MCP & Plugins", "detail": f"0 calls (30d): {names}"}],
+            "already_covered": _covered(gem, ["mcp"]),
+            "markdown": "- **Prefer Configured MCP Tools**: Use active MCP servers before writing one-off shell inspection scripts.",
+            "agy_prompt": unused_mcp[0].get("starter_prompt") or f"Use the {unused_mcp[0]['name']} MCP server to help inspect my current workspace.",
+            "skill_slug": None,
         })
 
     rank = {"high": 0, "med": 1, "low": 2}
@@ -1112,10 +1158,11 @@ def build_tip_of_the_day(
             "skill_slug": None,
         })
 
-    # Add up to 4 high-fit unused Personal / Plugin / Curated CLI skills
+    # Add up to 4 high-fit unused active Personal / Plugin / Curated CLI skills
     unused_good = [
         s for s in skills
-        if int(s.get("used_count") or 0) == 0
+        if s.get("enabled", True)
+        and int(s.get("used_count") or 0) == 0
         and s.get("source") in ("Personal", "Plugin", "Curated CLI")
     ][:4]
     for sk in unused_good:
@@ -1274,4 +1321,180 @@ def enrich_session_story(
     session["friction_tags"] = friction_tags
     session["story_lines"] = [line1, line2, line3]
     session["skill_hints"] = rich_hints
+
+
+def build_recommended_skills(
+    skills: list[dict[str, Any]],
+    sessions: list[dict[str, Any]],
+    git_repos: list[dict[str, Any]] | None = None,
+    playbook: list[dict[str, Any]] | None = None,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """
+    Smart 3-signal match over *unused* active skills:
+      1. Recent 14d session prompt/command themes
+      2. Discovered local workspace repo stack
+      3. Coach Playbook & transcript friction signals (retries/loops)
+    Prioritizes Personal / Plugin / Curated CLI first and diversifies across plugins/reasons.
+    """
+    unused_active = [
+        s for s in skills
+        if s.get("enabled", True) and int(s.get("used_count") or 0) == 0
+    ]
+    if not unused_active:
+        return []
+
+    theme_counts: Counter[str] = Counter()
+    has_err_friction = False
+    for sess in sessions or []:
+        sig = sess.get("signals") or {}
+        for t in sig.get("themes") or []:
+            theme_counts[t] += 1
+        err_tot = sum(int(v) for v in (sig.get("error_sigs") or {}).values())
+        st_tool, st_n = sig.get("max_streak") or ("", 0)
+        if err_tot > 0 or (st_tool and st_n >= LOOP_THRESHOLDS.get(st_tool, 6)):
+            has_err_friction = True
+
+    playbook_underused = {
+        str(c.get("skill_slug") or "").lower()
+        for c in (playbook or [])
+        if not c.get("already_covered") and c.get("kind") == "underused_skill" and c.get("skill_slug")
+    }
+
+    repos = git_repos or []
+    repo_blob = " ".join(
+        f"{r.get('name', '')} {r.get('path_masked', '')}".lower()
+        for r in repos
+    )
+    repo_theme_reasons: dict[str, str] = {}
+    if any(k in repo_blob for k in ("flutter", "beerjudge", "mobile")):
+        repo_theme_reasons["flutter"] = "Fits your Flutter & mobile workspace repos"
+    if any(k in repo_blob for k in ("dashboard", "portfolio", "website", "web")):
+        repo_theme_reasons["frontend"] = "Fits your web & dashboard repos"
+        repo_theme_reasons["testing"] = "Fits your web & dashboard repos"
+    if any(k in repo_blob for k in ("youtube", "happy", "marketing")):
+        repo_theme_reasons["video"] = "Fits your YouTube & content repos"
+    repo_cyber = any(k in repo_blob for k in ("caldera", "sec", "cyber"))
+    git_okf_slugs = {"okf", "wrapup", "smart-git-automation", "github"}
+    debug_friction_slugs = {
+        "systematic-debugging",
+        "debugger",
+        "powershell-windows",
+        "windows-shell-reliability",
+    }
+
+    themes_by_key = {t["key"]: t for t in WORKFLOW_THEMES}
+    scored: list[tuple[int, int, str, dict[str, Any], str]] = []
+
+    for sk in unused_active:
+        slug = str(sk.get("id") or "")
+        slug_low = slug.lower()
+        desc_low = str(sk.get("desc") or "").lower()
+        src = str(sk.get("source") or "")
+        cat = str(sk.get("category") or "")
+
+        reasons: list[tuple[int, str]] = []
+        signal_hits = 0
+
+        # Signal 1: Recent 14d session themes
+        for tkey, cnt in theme_counts.items():
+            th = themes_by_key.get(tkey)
+            if not th:
+                continue
+            pts = 0
+            if slug_low in th["skills"]:
+                pts = 34 + 4 * min(4, cnt)
+            else:
+                name_kws = [k.strip(" ./") for k in th["kw"] if len(k.strip(" ./")) >= 4 and " " not in k.strip()]
+                if any(k in slug_low or k in desc_low for k in name_kws):
+                    pts = 20 + 3 * min(4, cnt)
+            if pts > 0:
+                signal_hits += 1
+                reasons.append((pts, f"Matches {cnt} recent {th['label'].lower()} chat{'s' if cnt != 1 else ''}"))
+
+        # Signal 2: Repo stack
+        repo_pts = 0
+        repo_why = ""
+        for tkey, rwhy in repo_theme_reasons.items():
+            th = themes_by_key.get(tkey)
+            if not th:
+                continue
+            name_kws = [k.strip(" ./") for k in th["kw"] if len(k.strip(" ./")) >= 4 and " " not in k.strip()]
+            if slug_low in th["skills"] or any(k in slug_low for k in name_kws):
+                repo_pts = 18
+                repo_why = rwhy
+                break
+        if repo_pts == 0 and repo_cyber and cat == "Security & Cyber":
+            repo_pts = 18
+            repo_why = "Fits your security lab repos"
+        elif repo_pts == 0 and repos and slug_low in git_okf_slugs:
+            repo_pts = 18
+            repo_why = "Fits your multi-repo Git & OKF workflow"
+        if repo_pts > 0:
+            signal_hits += 1
+            reasons.append((repo_pts, repo_why))
+
+        # Signal 3: Coach friction & playbook
+        if slug_low in playbook_underused:
+            signal_hits += 1
+            reasons.append((28, "Flagged by Coach Playbook for unassisted sessions"))
+        elif has_err_friction and slug_low in debug_friction_slugs:
+            signal_hits += 1
+            reasons.append((22, "Helps prevent recent command/debugging retries"))
+
+        if src == "Community Pack" and signal_hits == 0:
+            continue
+
+        base_boost = {
+            "Personal": 22,
+            "Plugin": 15,
+            "Curated CLI": 11,
+            "Community Pack": 0,
+        }.get(src, 0)
+        total_score = base_boost + sum(p for p, _ in reasons)
+
+        if reasons:
+            reasons.sort(key=lambda r: -r[0])
+            why_it_fits = reasons[0][1]
+        elif src == "Personal":
+            why_it_fits = "Installed in your Personal stack — unused in recent chats"
+        elif src == "Plugin":
+            plug = str(sk.get("plugin") or "").strip()
+            why_it_fits = f"Included in your {plug or 'installed'} plugin — unused so far"
+        else:
+            why_it_fits = "Curated Antigravity CLI skill you haven't tried yet"
+
+        scored.append((total_score, int(sk.get("priority") or 4), slug_low, sk, why_it_fits))
+
+    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+    selected: list[dict[str, Any]] = []
+    plugin_counts: Counter[str] = Counter()
+    reason_counts: Counter[str] = Counter()
+
+    for total_score, _prio, _slug_low, sk, why_it_fits in scored:
+        plug = str(sk.get("plugin") or "").strip()
+        if plug and plugin_counts[plug] >= 2:
+            continue
+        if reason_counts[why_it_fits] >= 2:
+            continue
+        if plug:
+            plugin_counts[plug] += 1
+        reason_counts[why_it_fits] += 1
+        sid = str(sk.get("id") or "")
+        selected.append({
+            "id": sid,
+            "name": str(sk.get("name") or sid),
+            "desc": str(sk.get("desc") or "")[:180],
+            "source": str(sk.get("source") or ""),
+            "plugin": plug,
+            "category": str(sk.get("category") or "Other"),
+            "score": total_score,
+            "why_it_fits": why_it_fits,
+            "starter_prompt": f"Use the {sid} skill to help me with ",
+        })
+        if len(selected) >= max(1, limit):
+            break
+
+    return selected
 

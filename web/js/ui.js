@@ -1,7 +1,8 @@
 // AGY Dashboard v3 — Tabs, Metric Tooltips, Plain-English Glossary Drawer & Skill Preview Modal
 
-import { state, setActiveTab, toggleBookmark } from "./state.js";
-import { esc, copyToClipboard, renderStatusPill } from "./util.js";
+import { state, setActiveTab, setWelcomeDismissed, toggleBookmark } from "./state.js";
+import { esc, copyToClipboard, renderStatusPill, showToast } from "./util.js";
+import { actionsEnabled, previewAndApplyAction } from "./actions.js";
 
 export const METRIC_TOOLTIPS = {
   burst_5h: {
@@ -30,7 +31,7 @@ export const METRIC_TOOLTIPS = {
   },
   model_split: {
     title: "Model Tier Fit",
-    body: "Shows which models carried your workload. Argon/Pro costs 1.00x, Carbon/Flash costs 0.25x (4× lighter), Hydrogen costs 0.08x (12× lighter), and Claude uses its own pool.",
+    body: "Shows which models carried your workload. Gemini 4 Neon / Argon cost 1.00x, Carbon (0.25x) is 4× lighter, Hydrogen (0.08x) is 12× lighter, Orchestrator pairs planner + Hydrogen, and Claude/GPT uses its own separate pool.",
   },
   token_mix: {
     title: "Token Mix & Cache Hit %",
@@ -60,13 +61,29 @@ export const METRIC_TOOLTIPS = {
     title: "Installed Skills Library",
     body: "Skills are reusable playbooks (SKILL.md) that teach Antigravity specialized workflows on demand. Filter by Used vs. Unused to discover tools already sitting on your machine.",
   },
+  skills_recommended: {
+    title: "Recommended for You",
+    body: "Matched across 3 local signals: your last 14 days of chat themes, your discovered workspace repos, and Coach friction patterns — prioritizing unused Personal & Plugin skills first.",
+  },
+  skills_budget: {
+    title: "Prompt Context Budget (~250 Active Skills)",
+    body: "Antigravity includes up to ~250 active skills in its system prompt and excludes overflow skills alphabetically. Trimming unused Community Pack skills brings your important skills back into view with 1-click Undo.",
+  },
+  skills_audio: {
+    title: "Gemini Notebook Audio Briefing",
+    body: "Opt-in local pipeline using the nlm CLI to turn your 5–8 highest-fit unused skills into a short podcast briefing cached in ~/.agy-dashboard/audio/. Never runs automatically.",
+  },
   repos_pro: {
-    title: "Workspace Git Health (Pro)",
-    body: "Scans your local repository folders for uncommitted edits or unpushed commits so nothing gets stranded across machines.",
+    title: "Multi-Account Repos Hub (Pro)",
+    body: "Scans local repositories across your configured roots and GitHub accounts, checks includeIf author identity and conventional commit quality, and supports safe local-only commits.",
+  },
+  repos_commits_feed: {
+    title: "Recent Commits & Quality Feed (Pro)",
+    body: "Aggregates recent commits across discovered repos and checks whether each uses a conventional subject (feat/fix/docs...) plus a multi-line Why/Changes body.",
   },
   mcp_pro: {
     title: "Sanitized MCP & Plugins (Pro)",
-    body: "Lists configured Model Context Protocol servers and plugins by name and transport only. API keys, env vars, and secret headers are never read.",
+    body: "Lists configured Model Context Protocol servers, 7d/30d transcript call counts, tool schemas, and plugin skill bundles. API keys, env vars, headers, and CLI args are never read.",
   },
 };
 
@@ -85,7 +102,7 @@ const GLOSSARY_ITEMS = [
   },
   {
     term: "Credits = Your Subscription Fuel Gauge",
-    def: "Weighted fuel units combining token volume with model weight: Argon/Pro (1.00x), Carbon/Flash (0.25x — 4× lighter), and Hydrogen/Flash-Lite (0.08x — 12× lighter).",
+    def: "Weighted fuel units combining token volume with model weight: Gemini 4 Neon / Argon (1.00x), Carbon (0.25x — 4× lighter), Hydrogen (0.08x — 12× lighter), Orchestrator, and the separate Claude/GPT pool.",
   },
   {
     term: "5-Hour Burst vs. 7-Day Weekly Pools",
@@ -104,9 +121,19 @@ const GLOSSARY_ITEMS = [
 let activeModalSkill = null;
 let lastFocusedBeforeOverlay = null;
 let onBookmarkChangedCallback = null;
+let onSkillActionRefreshCallback = null;
+let onUiRenderAllCallback = null;
 
 export function registerBookmarkCallback(fn) {
   onBookmarkChangedCallback = fn;
+}
+
+export function registerRefreshCallback(fn) {
+  onSkillActionRefreshCallback = fn;
+}
+
+export function registerUiRenderCallback(fn) {
+  onUiRenderAllCallback = fn;
 }
 
 export function syncProTabsVisibility() {
@@ -243,18 +270,31 @@ export function initGlossaryDrawer() {
   drawer.addEventListener("click", (e) => {
     if (e.target === drawer) closeDrawer();
   });
+
+  document.getElementById("replayWelcomeBtn")?.addEventListener("click", () => {
+    setWelcomeDismissed(false);
+    closeDrawer();
+    activateTab("home", true);
+    if (onUiRenderAllCallback) onUiRenderAllCallback();
+    showToast("Welcome guide restored on Home ✓");
+  });
 }
 
-export function openSkillModal(skill) {
+export function openSkillModal(skill, onRefresh = null) {
   if (!skill) return;
   activeModalSkill = skill;
   lastFocusedBeforeOverlay = document.activeElement;
+  const refreshFn = onRefresh || onSkillActionRefreshCallback;
+  const canAct = actionsEnabled();
 
   const modal = document.getElementById("skillModal");
   document.getElementById("modalTitle").textContent = `/${skill.id}`;
   document.getElementById("modalDesc").textContent = skill.desc || "";
 
-  const usedPill = skill.used_count > 0
+  const isEnabled = skill.enabled !== false;
+  const usedPill = !isEnabled
+    ? renderStatusPill("warn", "Disabled")
+    : skill.used_count > 0
     ? renderStatusPill("ok", `Used ${skill.used_count}×`)
     : `<span class="tag-chip">Unused so far</span>`;
   const pluginSuffix = skill.plugin ? ` · ${skill.plugin}` : "";
@@ -263,7 +303,89 @@ export function openSkillModal(skill) {
     ${usedPill}
     <span class="tag-chip">${esc(skill.source)}${esc(pluginSuffix)}</span>
     <span class="tag-chip">${esc(skill.category)}</span>
+    ${skill.hidden_by_budget ? renderStatusPill("warn", "Hidden by budget") : ""}
   `;
+
+  // Skill category override & enable/disable controls (v3.3)
+  const catSel = document.getElementById("modalCategorySelect");
+  const saveCatBtn = document.getElementById("modalSaveCategoryBtn");
+  const resetCatBtn = document.getElementById("modalResetCategoryBtn");
+  const toggleBtn = document.getElementById("modalToggleSkillBtn");
+  const roNote = document.getElementById("modalReadonlyNote");
+
+  if (catSel) {
+    const cats = state.data.skills_budget_meta?.categories || [
+      "Security & Cyber",
+      "Flutter & Mobile",
+      "Cloud, DevOps & Containers",
+      "Web & Frontend",
+      "AI, Agents & Prompts",
+      "Marketing, YouTube & Writing",
+      "Data, Backend & Databases",
+      "Testing & QA",
+      "Workflow, Git & Docs",
+      "Other",
+    ];
+    catSel.innerHTML = cats
+      .map((c) => `<option value="${esc(c)}" ${c === skill.category ? "selected" : ""}>${esc(c)}</option>`)
+      .join("");
+    catSel.disabled = !canAct;
+  }
+
+  if (saveCatBtn) {
+    saveCatBtn.disabled = !canAct;
+    saveCatBtn.title = canAct ? "Save category override to ~/.agy-dashboard/skill_categories.json" : "Live mode only";
+    saveCatBtn.onclick = () => {
+      const chosen = catSel ? catSel.value : skill.category;
+      modal.hidden = true;
+      previewAndApplyAction(
+        "skill.set_category",
+        { slug: skill.id.toLowerCase(), category: chosen },
+        "Updated skill category",
+        refreshFn
+      );
+    };
+  }
+
+  if (resetCatBtn) {
+    resetCatBtn.hidden = !skill.category_overridden;
+    resetCatBtn.disabled = !canAct;
+    resetCatBtn.onclick = () => {
+      modal.hidden = true;
+      previewAndApplyAction(
+        "skill.set_category",
+        { slug: skill.id.toLowerCase(), category: "reset" },
+        "Reset skill category override",
+        refreshFn
+      );
+    };
+  }
+
+  const toggleable = Boolean(skill.toggleable ?? (skill.source === "Personal" || skill.source === "Community Pack"));
+  if (toggleBtn && roNote) {
+    if (toggleable) {
+      toggleBtn.hidden = false;
+      roNote.hidden = true;
+      toggleBtn.disabled = !canAct;
+      toggleBtn.textContent = isEnabled ? "Disable Skill" : "Enable Skill";
+      toggleBtn.title = canAct
+        ? (isEnabled ? "Move folder to skills-disabled/ (undoable)" : "Restore folder to active skills/")
+        : "Live mode only";
+      toggleBtn.onclick = () => {
+        const actName = isEnabled ? "skill.disable" : "skill.enable";
+        modal.hidden = true;
+        previewAndApplyAction(
+          actName,
+          { slug: skill.id },
+          isEnabled ? "Disabled skill" : "Enabled skill",
+          refreshFn
+        );
+      };
+    } else {
+      toggleBtn.hidden = true;
+      roNote.hidden = false;
+    }
+  }
 
   const triggerPrompt = `Use the ${skill.id} skill to help me with `;
   document.getElementById("modalTriggerText").textContent = `${triggerPrompt}<your task>`;

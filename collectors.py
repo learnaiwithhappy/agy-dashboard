@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -32,7 +33,19 @@ DASHBOARD_QUOTA_PATH = AGY_STATE_DIR / "quota_config.json"
 _ORIG_DASHBOARD_QUOTA_PATH = DASHBOARD_QUOTA_PATH
 TIPS_STATE_PATH = AGY_STATE_DIR / "tips_state.json"
 _ORIG_TIPS_STATE_PATH = TIPS_STATE_PATH
+SKILL_CATEGORIES_PATH = AGY_STATE_DIR / "skill_categories.json"
+_ORIG_SKILL_CATEGORIES_PATH = SKILL_CATEGORIES_PATH
+REPOS_CONFIG_PATH = AGY_STATE_DIR / "repos_config.json"
+_ORIG_REPOS_CONFIG_PATH = REPOS_CONFIG_PATH
+MCP_SCHEMAS_DIR = GEMINI_DIR / "antigravity-cli" / "mcp"
+_ORIG_MCP_SCHEMAS_DIR = MCP_SCHEMAS_DIR
+SKILLS_PROMPT_BUDGET = 250
 COACH_LOOKBACK_DAYS = 14
+CONVENTIONAL_COMMIT_RE = re.compile(
+    r"^(feat|fix|refactor|docs|test|chore|perf|style|build|ci|revert)(\([A-Za-z0-9._/-]+\))?!?:\s+\S+",
+    re.I,
+)
+GITHUB_REMOTE_RE = re.compile(r"(?:github\.com|gitlab\.com)[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?$", re.I)
 
 SHELL_FILE_WRITE_RE = re.compile(
     r"\b(Add-Content|Set-Content|Out-File|tee\s+-a)\b|>>\s*['\"]?[\w./\\-]+",
@@ -170,6 +183,14 @@ def pretty_model_name(raw: str) -> str:
     if not raw:
         return "Unknown"
     low = raw.lower()
+    if "orchestrator" in low:
+        if "carbon" in low:
+            return "Orchestrator (Carbon)"
+        if "neon" in low:
+            return "Orchestrator (Neon)"
+        if "argon" in low:
+            return "Orchestrator (Argon)"
+        return "Orchestrator"
     if "neon" in low:
         return "Gemini 4 Neon"
     if "argon" in low:
@@ -385,6 +406,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
     used_slash_cmds: set[str] = set()
     swarm_runs: list[dict[str, Any]] = []
     skill_usage: dict[str, dict[str, Any]] = {}
+    mcp_usage: dict[str, dict[str, Any]] = {}
     sessions: list[dict[str, Any]] = []
     loop_alerts: list[dict[str, Any]] = []
 
@@ -680,6 +702,31 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                                         if iso_d > rec["last_used"]:
                                             rec["last_used"] = iso_d
 
+                            # Detect MCP server tool calls & last-used telemetry
+                            mcp_srv = ""
+                            mcp_tool = ""
+                            if fn in ("call_mcp_tool", "read_resource", "list_resources"):
+                                mcp_srv = str(args_dict.get("ServerName") or "").strip().lower()
+                                mcp_tool = str(args_dict.get("ToolName") or fn).strip()
+                            elif fn.startswith("mcp_"):
+                                parts = fn[4:].split("_", 1)
+                                mcp_srv = parts[0].lower()
+                                mcp_tool = parts[1] if len(parts) > 1 else fn
+                            if mcp_srv:
+                                mrec = mcp_usage.setdefault(
+                                    mcp_srv,
+                                    {"calls_7d": 0, "calls_30d": 0, "last_used": "", "tools": Counter()},
+                                )
+                                mrec["calls_30d"] += 1
+                                if in_cur_7d:
+                                    mrec["calls_7d"] += 1
+                                if dt:
+                                    iso_m = dt.astimezone().strftime("%Y-%m-%d %H:%M")
+                                    if iso_m > mrec["last_used"]:
+                                        mrec["last_used"] = iso_m
+                                if mcp_tool:
+                                    mrec["tools"][mcp_tool] += 1
+
                         # Rolling windows & 7d breakdown
                         if dt and dt >= cutoff_7d:
                             had_7d = True
@@ -919,6 +966,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
         "swarm_traces": swarm_traces,
         "loop_alerts": loop_alerts[:5],
         "skill_usage": skill_usage,
+        "mcp_usage": mcp_usage,
     }
 
 
@@ -977,8 +1025,16 @@ def parse_skill_md(path: Path) -> tuple[dict[str, str], str]:
     return meta, body
 
 
+def all_skill_categories() -> list[str]:
+    return [cat for cat, _ in CATEGORY_RULES] + ["Other"]
+
+
 def load_skill_category_overrides() -> dict[str, str]:
-    override_path = AGY_STATE_DIR / "skill_categories.json"
+    override_path = (
+        SKILL_CATEGORIES_PATH
+        if SKILL_CATEGORIES_PATH != _ORIG_SKILL_CATEGORIES_PATH
+        else (AGY_STATE_DIR / "skill_categories.json")
+    )
     if not override_path.exists():
         return {}
     try:
@@ -1009,14 +1065,16 @@ def categorize_skill(name: str, desc: str, plugin: str = "", slug: str = "", ove
 def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     cat_overrides = load_skill_category_overrides()
     sources = [
-        ("Personal", 1, GEMINI_DIR / "config" / "skills", "flat"),
-        ("Plugin", 2, PLUGINS_DIR, "plugin"),
-        ("Curated CLI", 3, GEMINI_DIR / "antigravity-cli" / "skills", "flat"),
-        ("Community Pack", 4, GEMINI_DIR / "skills", "flat"),
+        ("Personal", 1, GEMINI_DIR / "config" / "skills", "flat", True),
+        ("Plugin", 2, PLUGINS_DIR, "plugin", True),
+        ("Curated CLI", 3, GEMINI_DIR / "antigravity-cli" / "skills", "flat", True),
+        ("Community Pack", 4, GEMINI_DIR / "skills", "flat", True),
+        ("Personal", 1, Path(str(GEMINI_DIR / "config" / "skills") + "-disabled"), "flat", False),
+        ("Community Pack", 4, Path(str(GEMINI_DIR / "skills") + "-disabled"), "flat", False),
     ]
     by_id: dict[str, dict[str, Any]] = {}
 
-    for src_label, prio, base_dir, mode in sources:
+    for src_label, prio, base_dir, mode, is_enabled in sources:
         if not base_dir.exists():
             continue
         files: list[tuple[Path, str]] = []
@@ -1073,9 +1131,13 @@ def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any
                 "source": src_label,
                 "plugin": plugin_name,
                 "priority": prio,
-                "status": "used" if used_cnt > 0 else "unused",
-                "recommended": src_label in ("Personal", "Plugin", "Curated CLI") or used_cnt > 0,
+                "enabled": is_enabled,
+                "toggleable": src_label in ("Personal", "Community Pack"),
+                "status": "disabled" if not is_enabled else ("used" if used_cnt > 0 else "unused"),
+                "recommended": is_enabled and (src_label in ("Personal", "Plugin", "Curated CLI") or used_cnt > 0),
                 "category": categorize_skill(name, desc, plugin_name, slug=slug, overrides=cat_overrides),
+                "category_overridden": slug in cat_overrides,
+                "hidden_by_budget": False,
                 "headings": headings,
                 "preview": preview,
                 "path": str(md_path).replace("\\", "/"),
@@ -1087,11 +1149,84 @@ def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any
                 by_id[slug] = rec
 
     items = list(by_id.values())
-    items.sort(key=lambda x: (-x["used_count"], x["priority"], x["name"].lower()))
+    enabled_items = [x for x in items if x["enabled"]]
+    enabled_items.sort(key=lambda x: (0 if x["priority"] <= 3 else 1, x["id"].lower()))
+    for idx, item in enumerate(enabled_items):
+        item["hidden_by_budget"] = idx >= SKILLS_PROMPT_BUDGET
+
+    items.sort(key=lambda x: (0 if x["enabled"] else 1, -x["used_count"], x["priority"], x["name"].lower()))
     return items
 
 
-def collect_mcp_and_plugins() -> dict[str, Any]:
+def compute_skills_budget_meta(skills: list[dict[str, Any]]) -> dict[str, Any]:
+    cats = all_skill_categories()
+    pack_categories: list[dict[str, Any]] = []
+    for cat in cats:
+        comm = [s for s in skills if s.get("source") == "Community Pack" and s.get("category") == cat]
+        if not comm:
+            continue
+        en_cnt = sum(1 for s in comm if s.get("enabled", True))
+        dis_cnt = sum(1 for s in comm if not s.get("enabled", True))
+        unused_en_cnt = sum(
+            1 for s in comm if s.get("enabled", True) and int(s.get("used_count") or 0) == 0
+        )
+        pack_categories.append({
+            "category": cat,
+            "enabled_count": en_cnt,
+            "disabled_count": dis_cnt,
+            "unused_enabled_count": unused_en_cnt,
+            "total_count": len(comm),
+        })
+
+    return {
+        "total_count": len(skills),
+        "enabled_count": sum(1 for s in skills if s.get("enabled", True)),
+        "disabled_count": sum(1 for s in skills if not s.get("enabled", True)),
+        "budget_limit": SKILLS_PROMPT_BUDGET,
+        "hidden_count": sum(1 for s in skills if s.get("enabled", True) and s.get("hidden_by_budget")),
+        "unused_community_trim_count": sum(
+            1 for s in skills
+            if s.get("enabled", True) and s.get("source") == "Community Pack" and int(s.get("used_count") or 0) == 0
+        ),
+        "categories": cats,
+        "category_packs": pack_categories,
+    }
+
+
+def _load_mcp_server_tools(server_name: str) -> list[dict[str, Any]]:
+    schemas_root = (
+        MCP_SCHEMAS_DIR
+        if MCP_SCHEMAS_DIR != _ORIG_MCP_SCHEMAS_DIR
+        else (GEMINI_DIR / "antigravity-cli" / "mcp")
+    )
+    if not schemas_root.is_dir():
+        return []
+    candidates = [server_name, server_name.replace("-", "_"), server_name.replace("_", "-")]
+    srv_dir = next((schemas_root / c for c in candidates if (schemas_root / c).is_dir()), None)
+    if not srv_dir:
+        return []
+    tools: list[dict[str, Any]] = []
+    for p in sorted(srv_dir.glob("*.json"))[:60]:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                continue
+            tname = str(raw.get("name") or p.stem)
+            tdesc = str(raw.get("description") or "").strip()[:180]
+            props = (raw.get("parameters") or {}).get("properties") if isinstance(raw.get("parameters"), dict) else {}
+            params = sorted(str(k) for k in props.keys())[:8] if isinstance(props, dict) else []
+            tools.append({"name": tname, "description": tdesc, "params": params})
+        except Exception:
+            continue
+    return tools
+
+
+def collect_mcp_and_plugins(
+    mcp_usage: dict[str, dict[str, Any]] | None = None,
+    skill_usage: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    usage_map = mcp_usage or {}
+    sk_usage = skill_usage or {}
     mcp_servers: list[dict[str, Any]] = []
     if MCP_CONFIG_PATH.exists():
         try:
@@ -1106,7 +1241,29 @@ def collect_mcp_and_plugins() -> dict[str, Any]:
                     transport = f"Local CLI ({Path(str(cfg.get('command', ''))).name})"
                 else:
                     transport = "Configured"
-                mcp_servers.append({"name": name, "enabled": not disabled, "transport": transport})
+                tools = _load_mcp_server_tools(name)
+                m_keys = [name.lower(), name.lower().replace("-", "_"), name.lower().replace("_", "-")]
+                u_rec = next((usage_map[k] for k in m_keys if k in usage_map), None)
+                c7 = int(u_rec.get("calls_7d") or 0) if u_rec else 0
+                c30 = int(u_rec.get("calls_30d") or 0) if u_rec else 0
+                last_u = str(u_rec.get("last_used") or "") if u_rec else ""
+                sample_tool = tools[0]["name"] if tools else ""
+                starter = (
+                    f"Use the {name} MCP server (`{sample_tool}`) to inspect my current workspace."
+                    if sample_tool
+                    else f"Use the {name} MCP server tools to help with my current task."
+                )
+                mcp_servers.append({
+                    "name": name,
+                    "enabled": not disabled,
+                    "transport": transport,
+                    "tools_count": len(tools),
+                    "tools": tools,
+                    "calls_7d": c7,
+                    "calls_30d": c30,
+                    "last_used": last_u,
+                    "starter_prompt": starter,
+                })
         except Exception:
             pass
 
@@ -1115,18 +1272,89 @@ def collect_mcp_and_plugins() -> dict[str, Any]:
         for pdir in sorted(PLUGINS_DIR.iterdir()):
             if not pdir.is_dir():
                 continue
-            sc = 0
+            slugs: list[str] = []
             sub = pdir / "skills"
             if sub.exists():
-                sc = sum(1 for c in sub.iterdir() if c.is_dir() and (c / "SKILL.md").exists())
+                for c in sorted(sub.iterdir()):
+                    if c.is_dir() and (c / "SKILL.md").exists():
+                        slugs.append(c.name)
             if (pdir / "SKILL.md").exists():
-                sc += 1
+                slugs.append(pdir.name)
+            used_30 = 0
+            last_u = ""
+            for sl in slugs:
+                sr = sk_usage.get(sl.lower())
+                if sr:
+                    used_30 += int(sr.get("count") or 0)
+                    lu = str(sr.get("last_used") or "")
+                    if lu > last_u:
+                        last_u = lu
+            first_sl = slugs[0] if slugs else pdir.name
+            starter = (
+                f"Use the {first_sl} skill from the {pdir.name} plugin to help me with "
+                if slugs
+                else f"Review the {pdir.name} plugin rules and help me with "
+            )
             plugins.append({
                 "name": pdir.name,
-                "skills": sc,
+                "skills": len(slugs),
+                "skill_slugs": slugs[:12],
                 "has_rules": (pdir / "rules").exists(),
+                "used_count_30d": used_30,
+                "last_used": last_u,
+                "starter_prompt": starter,
             })
     return {"mcp_servers": mcp_servers, "plugins": plugins}
+
+
+def load_repos_config() -> dict[str, Any]:
+    cfg_path = (
+        REPOS_CONFIG_PATH
+        if REPOS_CONFIG_PATH != _ORIG_REPOS_CONFIG_PATH
+        else (AGY_STATE_DIR / "repos_config.json")
+    )
+    extra_roots: list[Path] = []
+    masked: list[str] = []
+    if cfg_path.exists():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            items = raw.get("extra_roots") if isinstance(raw, dict) else []
+            if isinstance(items, list):
+                for entry in items[:20]:
+                    if not isinstance(entry, str) or not entry.strip():
+                        continue
+                    s = entry.strip()
+                    p = Path(str(HOME) + s[1:]) if s.startswith("~/") or s.startswith("~\\") else Path(s).expanduser()
+                    if p.exists() and p.is_dir():
+                        extra_roots.append(p)
+                        masked.append(mask_home(str(p)))
+        except Exception:
+            pass
+    return {"extra_roots": extra_roots, "extra_roots_masked": masked}
+
+
+def evaluate_commit_quality(subject: str, body: str = "") -> dict[str, Any]:
+    subj = (subject or "").strip()
+    has_conv = bool(CONVENTIONAL_COMMIT_RE.match(subj))
+    body_lines = [ln for ln in (body or "").splitlines() if ln.strip()]
+    has_body = len(body_lines) >= 2
+    if has_conv and has_body:
+        return {"tier": "good", "label": "Conventional + Body", "conventional": True, "has_body": True}
+    if has_conv:
+        return {"tier": "partial", "label": "Subject only", "conventional": True, "has_body": False}
+    return {"tier": "terse", "label": "Non-conventional", "conventional": False, "has_body": has_body}
+
+
+def _extract_remote_account(remote_url: str) -> tuple[str, str]:
+    url = (remote_url or "").strip()
+    if not url:
+        return "Local-only", ""
+    m = GITHUB_REMOTE_RE.search(url)
+    if m:
+        owner = m.group(1).strip()
+        repo = m.group(2).strip()
+        return owner or "Local-only", f"{owner}/{repo}" if owner and repo else ""
+    return "Other remote", ""
 
 
 def check_git_repo(repo_dir: Path) -> dict[str, Any] | None:
@@ -1135,8 +1363,11 @@ def check_git_repo(repo_dir: Path) -> dict[str, Any] | None:
     try:
         res = subprocess.run(
             ["git", "-C", str(repo_dir), "status", "--porcelain", "--branch"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2.5,
         )
         if res.returncode != 0:
@@ -1154,7 +1385,117 @@ def check_git_repo(repo_dir: Path) -> dict[str, Any] | None:
                 ahead = int(m_ah.group(1))
             if m_bh:
                 behind = int(m_bh.group(1))
+        changed_files: list[dict[str, str]] = []
+        for ln in lines[1:]:
+            if not ln.strip():
+                continue
+            st_code = ln[:2].strip() or "M"
+            fpath = ln[3:].strip().strip('"')
+            if " -> " in fpath:
+                fpath = fpath.split(" -> ", 1)[1].strip().strip('"')
+            if len(changed_files) < 40:
+                changed_files.append({"status": st_code, "path": fpath})
         dirty = sum(1 for ln in lines[1:] if ln.strip())
+
+        # Remote origin & account
+        rem_url = ""
+        try:
+            r_rem = subprocess.run(
+                ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+            )
+            if r_rem.returncode == 0:
+                rem_url = (r_rem.stdout or "").strip()
+        except Exception:
+            pass
+        account, remote_slug = _extract_remote_account(rem_url)
+        has_remote = bool(rem_url)
+
+        # Effective author identity (honoring includeIf + useConfigOnly)
+        author_name = ""
+        author_email = ""
+        try:
+            r_id = subprocess.run(
+                ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^user\.(name|email)$"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+            )
+            if r_id.returncode == 0:
+                for cfg_ln in (r_id.stdout or "").splitlines():
+                    if cfg_ln.startswith("user.name "):
+                        author_name = cfg_ln[len("user.name "):].strip()
+                    elif cfg_ln.startswith("user.email "):
+                        author_email = cfg_ln[len("user.email "):].strip()
+        except Exception:
+            pass
+        identity_ok = bool(author_name and author_email)
+
+        # Recent commits (last 4) + conventional quality check
+        recent_commits: list[dict[str, Any]] = []
+        try:
+            r_log = subprocess.run(
+                ["git", "-C", str(repo_dir), "log", "-n", "4", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b%x1e"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+            )
+            if r_log.returncode == 0 and r_log.stdout:
+                for rec_raw in r_log.stdout.split("\x1e"):
+                    rec_clean = rec_raw.strip("\r\n")
+                    if not rec_clean:
+                        continue
+                    parts = rec_clean.split("\x1f")
+                    if len(parts) < 5:
+                        continue
+                    c_sha = parts[0].strip()
+                    c_short = parts[1].strip()
+                    c_author = parts[2].strip()
+                    c_iso = parts[3].strip()
+                    c_subj = parts[4].strip()
+                    c_body = parts[5].strip() if len(parts) > 5 else ""
+                    dt_c = parse_iso_ts(c_iso)
+                    c_disp = dt_c.astimezone().strftime("%Y-%m-%d %H:%M") if dt_c else c_iso[:16].replace("T", " ")
+                    recent_commits.append({
+                        "repo": repo_dir.name,
+                        "account": account,
+                        "sha": c_sha,
+                        "short_sha": c_short,
+                        "author": c_author,
+                        "date_iso": c_iso,
+                        "date_display": c_disp,
+                        "subject": c_subj,
+                        "quality": evaluate_commit_quality(c_subj, c_body),
+                    })
+        except Exception:
+            pass
+
+        last_commit = recent_commits[0] if recent_commits else None
+        warnings: list[str] = []
+        if not has_remote:
+            warnings.append("No origin remote configured")
+        if not identity_ok:
+            warnings.append("Missing git author identity (user.name/email)")
+        if dirty > 0:
+            warnings.append(f"{dirty} uncommitted change{'s' if dirty != 1 else ''}")
+        if ahead > 0:
+            warnings.append(f"{ahead} unpushed commit{'s' if ahead != 1 else ''}")
+        if behind > 0:
+            warnings.append(f"{behind} commit{'s' if behind != 1 else ''} behind remote")
+        if last_commit and last_commit["quality"]["tier"] == "terse":
+            warnings.append("Last commit wasn't conventional")
+
         return {
             "name": repo_dir.name,
             "path": str(repo_dir).replace("\\", "/"),
@@ -1164,23 +1505,41 @@ def check_git_repo(repo_dir: Path) -> dict[str, Any] | None:
             "ahead": ahead,
             "behind": behind,
             "clean": dirty == 0 and ahead == 0,
+            "account": account,
+            "remote_slug": remote_slug,
+            "has_remote": has_remote,
+            "author_name": author_name,
+            "author_email": author_email,
+            "identity_ok": identity_ok,
+            "changed_files": changed_files,
+            "last_commit": last_commit,
+            "recent_commits": recent_commits,
+            "warnings": warnings,
         }
     except Exception:
         return None
 
 
 def collect_git_health() -> list[dict[str, Any]]:
+    repos_cfg = load_repos_config()
     candidates: list[Path] = []
     for root in [KNOWLEDGE_DIR, HOME / "agy-workspace"]:
         if root.exists() and (root / ".git").exists():
             candidates.append(root)
 
-    for parent in [HOME / "source" / "repos", HOME / "repos", HOME / "projects", HOME / "dev"]:
+    scan_parents = [HOME / "source" / "repos", HOME / "repos", HOME / "projects", HOME / "dev"]
+    for extra in repos_cfg["extra_roots"]:
+        if (extra / ".git").exists():
+            candidates.append(extra)
+        elif extra not in scan_parents:
+            scan_parents.append(extra)
+
+    for parent in scan_parents:
         if parent.exists() and parent.is_dir():
             for child in sorted(parent.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
                 if child.is_dir() and (child / ".git").exists():
                     candidates.append(child)
-                if len(candidates) >= 24:
+                if len(candidates) >= 36:
                     break
 
     seen: set[str] = set()
@@ -1197,6 +1556,33 @@ def collect_git_health() -> list[dict[str, Any]]:
     # Sort dirty / unpushed repos first so action items float to top
     results.sort(key=lambda r: (0 if r["dirty"] > 0 else (1 if r["ahead"] > 0 else 2), r["name"].lower()))
     return results
+
+
+def build_repos_meta(git_repos: list[dict[str, Any]]) -> dict[str, Any]:
+    repos_cfg = load_repos_config()
+    acc_counts: dict[str, dict[str, int]] = {}
+    feed: list[dict[str, Any]] = []
+    for r in git_repos or []:
+        acc = str(r.get("account") or "Local-only")
+        slot = acc_counts.setdefault(acc, {"count": 0, "dirty_count": 0})
+        slot["count"] += 1
+        if r.get("dirty", 0) > 0:
+            slot["dirty_count"] += 1
+        for c in r.get("recent_commits") or []:
+            feed.append(c)
+
+    accounts = [
+        {"account": acc, "count": info["count"], "dirty_count": info["dirty_count"]}
+        for acc, info in sorted(acc_counts.items(), key=lambda x: (-x[1]["count"], x[0].lower()))
+    ]
+    feed.sort(key=lambda c: str(c.get("date_iso") or ""), reverse=True)
+    return {
+        "accounts": accounts,
+        "recent_commits_feed": feed[:25],
+        "extra_roots_masked": repos_cfg["extra_roots_masked"],
+        "default_roots": ["~/knowledge", "~/agy-workspace", "~/source/repos", "~/repos", "~/projects", "~/dev"],
+        "gh_installed": bool(shutil.which("gh")),
+    }
 
 
 def load_tips_state() -> dict[str, Any]:
@@ -1226,8 +1612,9 @@ def build_dashboard_payload() -> dict[str, Any]:
     active_model = detect_active_model()
     telem = collect_transcript_telemetry()
     skills = collect_skills(telem["skill_usage"])
-    mcp_plugins = collect_mcp_and_plugins()
+    mcp_plugins = collect_mcp_and_plugins(telem.get("mcp_usage"), telem.get("skill_usage"))
     git_repos = collect_git_health()
+    repos_meta = build_repos_meta(git_repos)
     history = parse_history_rows(cfg.get("history", []))
     tips_state = load_tips_state()
 
@@ -1238,7 +1625,12 @@ def build_dashboard_payload() -> dict[str, Any]:
             gemini_md_text = GEMINI_MD_PATH.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         gemini_md_text = ""
-    playbook = coach.build_coach_playbook(telem["coach_sessions"], skills, gemini_md_text)
+    playbook = coach.build_coach_playbook(
+        telem["coach_sessions"],
+        skills,
+        gemini_md_text,
+        mcp_servers=mcp_plugins["mcp_servers"],
+    )
     tool_habits = coach.build_tool_habits(telem.get("tool_habits_raw") or {})
     habits_score = coach.compute_habits_score(
         telem.get("sessions_7d") or [],
@@ -1256,6 +1648,14 @@ def build_dashboard_payload() -> dict[str, Any]:
     )
     for s in telem["sessions"]:
         coach.enrich_session_story(s, skills, playbook)
+    skills_budget_meta = compute_skills_budget_meta(skills)
+    recommended_skills = coach.build_recommended_skills(
+        skills,
+        telem["coach_sessions"],
+        git_repos,
+        playbook,
+        limit=6,
+    )
     for s in telem["sessions"]:
         s.pop("signals", None)  # raw signals stay server-side
     del gemini_md_text
@@ -1357,9 +1757,12 @@ def build_dashboard_payload() -> dict[str, Any]:
         "history": history,
         "skills": skills,
         "skills_used_count": sum(1 for s in skills if s["used_count"] > 0),
+        "skills_budget_meta": skills_budget_meta,
+        "recommended_skills": recommended_skills,
         "slash_commands": SLASH_COMMANDS,
         "mcp_servers": mcp_plugins["mcp_servers"],
         "plugins": mcp_plugins["plugins"],
         "git_repos": git_repos,
+        "repos_meta": repos_meta,
         "dirty_repos_count": sum(1 for r in git_repos if not r["clean"]),
     }

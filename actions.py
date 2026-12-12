@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -29,6 +30,7 @@ from typing import Any, Callable
 COACH_RULES_HEADING = "## AGY Dashboard Coach Rules"
 CARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+FOLDER_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 COACH_HEADING_RE = re.compile(r"^##\s+AGY Dashboard Coach Rules\s*$")
 ANY_TOP_HEADING_RE = re.compile(r"^#{1,2}\s+\S")
 
@@ -117,6 +119,8 @@ class ActionEngine:
         skill_roots: dict[str, Path],
         card_lookup: Callable[[str], dict[str, Any] | None] | None = None,
         usage_provider: Callable[[], dict[str, dict[str, float]]] | None = None,
+        used_slugs_provider: Callable[[], set[str]] | None = None,
+        repo_lookup: Callable[[str], Path | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime.datetime] | None = None,
     ) -> None:
@@ -125,11 +129,15 @@ class ActionEngine:
         self.skill_roots = {k: Path(v) for k, v in skill_roots.items()}
         self.card_lookup = card_lookup or (lambda _cid: None)
         self.usage_provider = usage_provider or (lambda: {"gemini": {}, "claude": {}})
+        self.used_slugs_provider = used_slugs_provider or (lambda: set())
+        self.repo_lookup = repo_lookup
         self.clock = clock
         self.wall_clock = wall_clock or _default_wall_clock
 
         self.quota_config_path = self.state_dir / "quota_config.json"
         self.tips_state_path = self.state_dir / "tips_state.json"
+        self.skill_categories_path = self.state_dir / "skill_categories.json"
+        self.repos_config_path = self.state_dir / "repos_config.json"
         self.backups_dir = self.state_dir / "backups"
         self.audit_log_path = self.state_dir / "actions.jsonl"
 
@@ -554,6 +562,512 @@ class ActionEngine:
             "meta": {"pool": pool, "window": window, "agy_pct": pct_val, "new_limit": new_limit},
         }
 
+    def _load_skill_categories_doc(self) -> tuple[dict[str, str], bytes | None, str]:
+        if not self.skill_categories_path.exists():
+            return {}, None, "absent"
+        raw = self.skill_categories_path.read_bytes()
+        sha = _sha256_bytes(raw)
+        try:
+            loaded = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ActionError(400, "corrupt_skill_categories", f"Existing skill_categories.json is invalid JSON: {exc}") from exc
+        if not isinstance(loaded, dict):
+            return {}, raw, sha
+        clean = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in loaded.items()
+            if str(k).strip() and isinstance(v, str) and str(v).strip()
+        }
+        return clean, raw, sha
+
+    def _preview_skill_set_category(self, params: dict[str, Any]) -> dict[str, Any]:
+        import collectors
+
+        raw_slug = params.get("slug")
+        if not isinstance(raw_slug, str):
+            raise ActionError(400, "invalid_slug", "Skill slug must be a string.")
+        slug = raw_slug.strip().lower()
+        if ".." in slug or not SLUG_RE.match(slug):
+            raise ActionError(400, "invalid_slug", "Skill slug must match ^[a-z0-9][a-z0-9._-]{0,63}$ without '..'.")
+
+        category = str(params.get("category") or "").strip()
+        allowed = set(collectors.all_skill_categories())
+        if category != "reset" and category not in allowed:
+            raise ActionError(400, "invalid_category", f"Unsupported category '{category}'.")
+
+        cur_doc, orig_raw, base_sha = self._load_skill_categories_doc()
+        old_str = orig_raw.decode("utf-8", errors="replace") if orig_raw is not None else ""
+        new_doc = dict(cur_doc)
+        if category == "reset":
+            if slug not in new_doc:
+                raise ActionError(409, "no_change", f"No custom category override exists for '{slug}'.")
+            new_doc.pop(slug, None)
+            summary = f"Reset category override for '{slug}'"
+        else:
+            if new_doc.get(slug) == category:
+                raise ActionError(409, "no_change", f"'{slug}' already uses category '{category}'.")
+            new_doc[slug] = category
+            summary = f"Categorize '{slug}' under '{category}'"
+
+        new_str = json.dumps(dict(sorted(new_doc.items())), indent=2) + "\n"
+        new_bytes = new_str.encode("utf-8")
+        target_label = "~/.agy-dashboard/skill_categories.json"
+        diff = "".join(
+            difflib.unified_diff(
+                old_str.splitlines(keepends=True),
+                new_str.splitlines(keepends=True),
+                fromfile=f"a/{target_label}",
+                tofile=f"b/{target_label}",
+                n=3,
+            )
+        )
+        return {
+            "kind": "file_write",
+            "action": "skill.set_category",
+            "summary": summary,
+            "target_path": self.skill_categories_path,
+            "target_label": target_label,
+            "base_sha256": base_sha,
+            "after_sha256": _sha256_bytes(new_bytes),
+            "orig_bytes": orig_raw,
+            "new_bytes": new_bytes,
+            "diff": diff,
+            "warnings": [],
+            "meta": {"slug": slug, "category": category},
+        }
+
+    def _preview_skill_batch_toggle(self, params: dict[str, Any]) -> dict[str, Any]:
+        import collectors
+
+        mode = params.get("mode")
+        op = params.get("op")
+        if mode not in ("trim_unused", "category_pack"):
+            raise ActionError(400, "invalid_params", "mode must be 'trim_unused' or 'category_pack'.")
+        if op not in ("disable", "enable"):
+            raise ActionError(400, "invalid_params", "op must be 'disable' or 'enable'.")
+        if mode == "trim_unused" and op != "disable":
+            raise ActionError(400, "invalid_params", "trim_unused only supports op='disable'.")
+
+        community_root = self.skill_roots.get("Community Pack")
+        if not community_root:
+            raise ActionError(404, "skill_root_missing", "Community Pack skill root is not configured.")
+        disabled_root = Path(str(community_root) + "-disabled")
+
+        raw_prot = params.get("protected_slugs")
+        client_prot: set[str] = set()
+        if raw_prot is not None:
+            if not isinstance(raw_prot, list) or len(raw_prot) > 5000:
+                raise ActionError(400, "invalid_params", "protected_slugs must be a list of strings (max 5000).")
+            for item in raw_prot:
+                if isinstance(item, str) and item.strip():
+                    client_prot.add(item.strip().lower())
+
+        used_slugs = {str(s).strip().lower() for s in (self.used_slugs_provider() or set())}
+        protected = client_prot | used_slugs
+
+        category = ""
+        cat_overrides: dict[str, str] = {}
+        if mode == "category_pack":
+            category = str(params.get("category") or "").strip()
+            if category not in set(collectors.all_skill_categories()):
+                raise ActionError(400, "invalid_category", f"Unsupported category '{category}'.")
+            if self.skill_categories_path.exists():
+                try:
+                    cat_overrides, _, _ = self._load_skill_categories_doc()
+                except ActionError:
+                    cat_overrides = {}
+
+        src_root = community_root if op == "disable" else disabled_root
+        dst_root = disabled_root if op == "disable" else community_root
+
+        folder_names: list[str] = []
+        if src_root.is_dir():
+            for d in sorted(src_root.iterdir(), key=lambda p: p.name.lower()):
+                if not d.is_dir():
+                    continue
+                if ".." in d.name or not FOLDER_SLUG_RE.match(d.name):
+                    continue
+                if not (d / "SKILL.md").exists():
+                    continue
+                if (dst_root / d.name).exists():
+                    continue
+                slug_low = d.name.lower()
+                if op == "disable" and slug_low in protected:
+                    continue
+                if mode == "category_pack":
+                    meta, body = collectors.parse_skill_md(d / "SKILL.md")
+                    name = meta.get("name") or d.name
+                    desc = meta.get("description", "").strip()
+                    if not desc:
+                        for para in body.split("\n\n"):
+                            p = para.strip()
+                            if p and not p.startswith("#") and not p.startswith("```"):
+                                desc = re.sub(r"\s+", " ", p)[:220]
+                                break
+                    sk_cat = collectors.categorize_skill(
+                        name, desc or "", "", slug=slug_low, overrides=cat_overrides
+                    )
+                    if sk_cat != category:
+                        continue
+                folder_names.append(d.name)
+
+        if not folder_names:
+            raise ActionError(
+                409,
+                "nothing_to_move",
+                "No eligible Community Pack skills need moving (Personal, Plugin, Curated CLI, Used, and ★ Bookmarked skills stay untouched).",
+            )
+
+        from_label = _skill_masked_root("Community Pack", disabled=(op == "enable"))
+        to_label = _skill_masked_root("Community Pack", disabled=(op == "disable"))
+        listed = folder_names[:40]
+        prefix = "-" if op == "disable" else "+"
+        diff_lines = [
+            f"--- from: {from_label} ({len(folder_names)} folders)",
+            f"+++ to:   {to_label} ({len(folder_names)} folders)",
+            *[f"{prefix} {from_label}/{nm} -> {to_label}/{nm}" for nm in listed],
+        ]
+        if len(folder_names) > len(listed):
+            diff_lines.append(f"... (+{len(folder_names) - len(listed)} more Community Pack skills)")
+        diff = "\n".join(diff_lines) + "\n"
+
+        if mode == "trim_unused":
+            summary = f"Trim {len(folder_names)} unused Community Pack skills to skills-disabled/"
+        else:
+            verb = "Disable unused" if op == "disable" else "Enable"
+            summary = f"{verb} '{category}' Community Pack ({len(folder_names)} skills)"
+
+        warnings = [
+            "Only Community Pack skills are moved. Personal, Plugin, Curated CLI, Used, and ★ Bookmarked skills stay active and untouched."
+        ]
+        return {
+            "kind": "batch_folder_move",
+            "action": "skill.batch_toggle",
+            "summary": summary,
+            "src_root": src_root,
+            "dst_root": dst_root,
+            "folder_names": folder_names,
+            "target_label": "~/.gemini/skills",
+            "base_sha256": f"batch_ready:{len(folder_names)}",
+            "after_sha256": f"batch_moved:{op}:{len(folder_names)}",
+            "diff": diff,
+            "warnings": warnings,
+            "meta": {
+                "source": "Community Pack",
+                "mode": mode,
+                "op": op,
+                "category": category,
+                "slugs": folder_names,
+                "count": len(folder_names),
+            },
+        }
+
+    # ------------------------------------------------------------------ #
+    # Multi-Repo Scan Roots & Local Git Commit Helpers (v3.4)
+    # ------------------------------------------------------------------ #
+
+    def _run_git(self, repo_dir: Path, args: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+
+    def _read_repo_identity(self, repo_dir: Path) -> tuple[str, str, bool]:
+        aname = ""
+        aemail = ""
+        res = self._run_git(repo_dir, ["config", "--get-regexp", r"^user\.(name|email)$"], timeout=2.0)
+        if res.returncode == 0:
+            for ln in (res.stdout or "").splitlines():
+                if ln.startswith("user.name "):
+                    aname = ln[len("user.name "):].strip()
+                elif ln.startswith("user.email "):
+                    aemail = ln[len("user.email "):].strip()
+        return aname, aemail, bool(aname and aemail)
+
+    def _read_repo_head(self, repo_dir: Path) -> str:
+        res = self._run_git(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=2.0)
+        if res.returncode == 0:
+            return (res.stdout or "").strip()
+        return "root"
+
+    def _parse_porcelain_files(self, repo_dir: Path) -> list[dict[str, str]]:
+        res = self._run_git(repo_dir, ["status", "--porcelain", "-uall"], timeout=4.0)
+        if res.returncode != 0:
+            raise ActionError(500, "git_status_failed", "Failed to read git repository status.")
+        out: list[dict[str, str]] = []
+        for ln in (res.stdout or "").splitlines():
+            if not ln.strip():
+                continue
+            st = ln[:2].strip() or "M"
+            raw_p = ln[3:].strip().strip('"')
+            if " -> " in raw_p:
+                raw_p = raw_p.split(" -> ", 1)[1].strip().strip('"')
+            if raw_p:
+                out.append({"status": st, "path": raw_p})
+        return out
+
+    def _single_file_diff_preview(self, repo_dir: Path, rel_path: str, status: str) -> str:
+        import collectors
+
+        repo_root = repo_dir.resolve()
+        try:
+            cand = (repo_root / rel_path).resolve()
+        except Exception:
+            return ""
+        if repo_root not in cand.parents and cand != repo_root:
+            return ""
+
+        text = ""
+        if status == "??":
+            if cand.is_file():
+                try:
+                    raw = cand.read_bytes()
+                    if b"\x00" in raw[:1024]:
+                        text = f"+++ new binary file: {rel_path} ({len(raw)} bytes)"
+                    else:
+                        lines = raw.decode("utf-8", errors="replace").splitlines()[:50]
+                        text = f"+++ untracked: {rel_path}\n" + "\n".join(f"+ {ln}" for ln in lines)
+                except OSError:
+                    text = f"+++ untracked: {rel_path}"
+        else:
+            d_res = self._run_git(repo_dir, ["diff", "HEAD", "--", rel_path], timeout=3.0)
+            if d_res.returncode != 0 or not (d_res.stdout or "").strip():
+                d_res = self._run_git(repo_dir, ["diff", "--", rel_path], timeout=3.0)
+            text = (d_res.stdout or "").strip()
+            if not text:
+                text = f"({status} {rel_path})"
+
+        masked = collectors.mask_home(text)
+        if len(masked) > 3500:
+            masked = masked[:3500] + "\n... (diff truncated)"
+        return masked
+
+    def inspect_repo_for_commit(self, repo_key: str) -> dict[str, Any]:
+        import collectors
+
+        if self.repo_lookup is None:
+            raise ActionError(501, "not_implemented", "Repository inspection is not configured.")
+        if not isinstance(repo_key, str) or not repo_key.strip():
+            raise ActionError(400, "invalid_params", "repo parameter is required.")
+        repo_dir = self.repo_lookup(repo_key.strip())
+        if not repo_dir or not (repo_dir / ".git").exists():
+            raise ActionError(404, "repo_not_found", f"Repository '{repo_key}' not found.")
+
+        br_res = self._run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=2.0)
+        branch = (br_res.stdout or "").strip() if br_res.returncode == 0 else "HEAD"
+        aname, aemail, id_ok = self._read_repo_identity(repo_dir)
+        files_raw = self._parse_porcelain_files(repo_dir)[:30]
+        files_out: list[dict[str, str]] = []
+        for f in files_raw:
+            files_out.append({
+                "path": f["path"],
+                "status": f["status"],
+                "diff": self._single_file_diff_preview(repo_dir, f["path"], f["status"]),
+            })
+
+        first_name = Path(files_out[0]["path"]).name if files_out else "changes"
+        default_subject = (
+            f"chore({repo_dir.name}): update {first_name}"
+            if len(files_out) == 1
+            else f"chore({repo_dir.name}): update {len(files_out)} files"
+        )
+        changes_bullets = "\n".join(f"- Update {f['path']}" for f in files_out[:6]) or "- Update workspace files"
+        default_body = f"Why:\n- Explain why these changes are needed.\n\nChanges:\n{changes_bullets}"
+
+        return {
+            "repo": repo_dir.name,
+            "path_masked": collectors.mask_home(str(repo_dir)),
+            "branch": branch,
+            "author_name": aname,
+            "author_email": aemail,
+            "identity_ok": id_ok,
+            "files": files_out,
+            "default_subject": default_subject,
+            "default_body": default_body,
+        }
+
+    def _load_repos_config_doc(self) -> tuple[dict[str, Any], bytes | None, str]:
+        if not self.repos_config_path.exists():
+            return {"extra_roots": []}, None, "absent"
+        raw = self.repos_config_path.read_bytes()
+        sha = _sha256_bytes(raw)
+        try:
+            loaded = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ActionError(400, "corrupt_repos_config", f"Existing repos_config.json is invalid JSON: {exc}") from exc
+        roots = loaded.get("extra_roots") if isinstance(loaded, dict) else []
+        if not isinstance(roots, list):
+            roots = []
+        return {"extra_roots": [str(x) for x in roots if isinstance(x, str)]}, raw, sha
+
+    def _preview_repos_set_roots(self, params: dict[str, Any]) -> dict[str, Any]:
+        import collectors
+
+        raw_roots = params.get("extra_roots")
+        if not isinstance(raw_roots, list) or len(raw_roots) > 20:
+            raise ActionError(400, "invalid_params", "extra_roots must be a list of directory strings (max 20).")
+
+        clean_roots: list[str] = []
+        seen: set[str] = set()
+        for item in raw_roots:
+            if not isinstance(item, str):
+                raise ActionError(400, "invalid_params", "Each extra root must be a string path.")
+            s = item.strip()
+            if not s:
+                continue
+            p = (
+                Path(str(collectors.HOME) + s[1:])
+                if s.startswith("~/") or s.startswith("~\\")
+                else Path(s).expanduser()
+            )
+            if not p.exists() or not p.is_dir():
+                raise ActionError(400, "invalid_repo_root", f"Directory not found: {collectors.mask_home(s)}")
+            masked = collectors.mask_home(str(p.resolve()))
+            key = masked.lower()
+            if key not in seen:
+                seen.add(key)
+                clean_roots.append(masked)
+
+        cur_doc, orig_raw, base_sha = self._load_repos_config_doc()
+        old_str = orig_raw.decode("utf-8", errors="replace") if orig_raw is not None else ""
+        new_doc = {"extra_roots": clean_roots}
+        new_str = json.dumps(new_doc, indent=2) + "\n"
+        new_bytes = new_str.encode("utf-8")
+        target_label = "~/.agy-dashboard/repos_config.json"
+        diff = "".join(
+            difflib.unified_diff(
+                old_str.splitlines(keepends=True),
+                new_str.splitlines(keepends=True),
+                fromfile=f"a/{target_label}",
+                tofile=f"b/{target_label}",
+                n=3,
+            )
+        )
+        return {
+            "kind": "file_write",
+            "action": "repos.set_roots",
+            "summary": f"Configure {len(clean_roots)} extra repo scan folder{'s' if len(clean_roots) != 1 else ''}",
+            "target_path": self.repos_config_path,
+            "target_label": target_label,
+            "base_sha256": base_sha,
+            "after_sha256": _sha256_bytes(new_bytes),
+            "orig_bytes": orig_raw,
+            "new_bytes": new_bytes,
+            "diff": diff,
+            "warnings": [],
+            "meta": {"count": len(clean_roots)},
+        }
+
+    def _preview_git_commit(self, params: dict[str, Any]) -> dict[str, Any]:
+        import collectors
+
+        repo_key = str(params.get("repo") or "").strip()
+        if not repo_key:
+            raise ActionError(400, "invalid_params", "repo must be a non-empty string.")
+        repo_dir = self.repo_lookup(repo_key) if self.repo_lookup else None
+        if not repo_dir or not (repo_dir / ".git").exists():
+            raise ActionError(404, "repo_not_found", f"Repository '{repo_key}' not found.")
+
+        aname, aemail, id_ok = self._read_repo_identity(repo_dir)
+        if not id_ok:
+            raise ActionError(
+                412,
+                "missing_git_identity",
+                f"Git author identity (user.name / user.email) is missing for '{repo_dir.name}'. Add an origin remote matching ~/.gitconfig includeIf first.",
+            )
+
+        raw_files = params.get("files")
+        if not isinstance(raw_files, list) or not (1 <= len(raw_files) <= 50):
+            raise ActionError(400, "invalid_params", "Select between 1 and 50 files to commit.")
+        dirty_set = {f["path"] for f in self._parse_porcelain_files(repo_dir)}
+        files: list[str] = []
+        seen_f: set[str] = set()
+        for raw_f in raw_files:
+            if not isinstance(raw_f, str) or not raw_f.strip():
+                raise ActionError(400, "invalid_params", "Invalid file path in commit selection.")
+            fp = raw_f.strip()
+            if fp.startswith(("/", "\\", "-")) or ".." in Path(fp).parts or ":" in fp:
+                raise ActionError(400, "invalid_params", f"Unsafe file path '{fp}'.")
+            if fp not in dirty_set:
+                raise ActionError(409, "file_not_dirty", f"File '{fp}' has no uncommitted changes in '{repo_dir.name}'.")
+            if fp not in seen_f:
+                seen_f.add(fp)
+                files.append(fp)
+
+        subject = str(params.get("subject") or "").strip()
+        body = str(params.get("body") or "").strip()
+        if not collectors.CONVENTIONAL_COMMIT_RE.match(subject) or len(subject) > 120:
+            raise ActionError(
+                400,
+                "invalid_commit_subject",
+                "Commit subject must follow conventional format, e.g. 'feat(ui): summary' (<=120 chars).",
+            )
+        if len(re.sub(r"\s+", "", body)) < 10:
+            raise ActionError(
+                400,
+                "invalid_commit_body",
+                "Commit body must explain Why / Changes (at least 10 non-space characters).",
+            )
+
+        head_before = self._read_repo_head(repo_dir)
+        target_label = collectors.mask_home(str(repo_dir))
+        diff_lines = [
+            f"--- repo: {target_label} (author: {aname} <{aemail}>)",
+            f"+++ local commit ({len(files)} file{'s' if len(files) != 1 else ''})",
+            f"+ {subject}",
+            *[f"+   {ln}" for ln in body.splitlines()],
+            *[f"+ stage: {fp}" for fp in files],
+        ]
+        return {
+            "kind": "git_commit",
+            "action": "git.commit",
+            "summary": f"Commit {len(files)} file{'s' if len(files) != 1 else ''} in {repo_dir.name}: {subject}",
+            "repo_dir": repo_dir,
+            "repo_key": repo_key,
+            "files": files,
+            "subject": subject,
+            "body": body,
+            "head_before": head_before,
+            "target_label": target_label,
+            "base_sha256": head_before,
+            "after_sha256": f"commit:{len(files)}",
+            "diff": "\n".join(diff_lines) + "\n",
+            "warnings": ["Local commit only — AGY Dashboard never pushes to remotes automatically."],
+            "meta": {
+                "repo": repo_dir.name,
+                "repo_key": repo_key,
+                "subject": subject,
+                "files": files,
+                "parent_sha": head_before,
+                "author": f"{aname} <{aemail}>",
+            },
+        }
+
+    def _can_undo_git_commit(self, entry: dict[str, Any]) -> tuple[bool, Path | None, str]:
+        if self.repo_lookup is None:
+            return False, None, "Repo lookup unavailable."
+        meta = entry.get("meta") or {}
+        rkey = str(meta.get("repo_key") or meta.get("repo") or "").strip()
+        commit_sha = str(meta.get("commit_sha") or entry.get("after_sha") or "").strip()
+        parent_sha = str(meta.get("parent_sha") or entry.get("before_sha") or "").strip()
+        if not rkey or not commit_sha or parent_sha in ("", "root"):
+            return False, None, "Initial root commit cannot be soft-reset."
+        repo_dir = self.repo_lookup(rkey)
+        if not repo_dir or not (repo_dir / ".git").exists():
+            return False, None, f"Repository '{rkey}' not found."
+        cur_head = self._read_repo_head(repo_dir)
+        if cur_head != commit_sha:
+            return False, repo_dir, "Repository HEAD moved after this commit."
+        r_rem = self._run_git(repo_dir, ["branch", "-r", "--contains", commit_sha], timeout=2.5)
+        if r_rem.returncode == 0 and (r_rem.stdout or "").strip():
+            return False, repo_dir, "Commit has already been pushed to a remote branch."
+        return True, repo_dir, ""
+
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
@@ -565,11 +1079,19 @@ class ActionEngine:
             raise ActionError(400, "invalid_params", "params must be a JSON object.")
 
         if action == "git.commit":
-            raise ActionError(501, "not_implemented", "git.commit is reserved for v3.4.")
-        if action == "coach.apply_rule":
+            if self.repo_lookup is None:
+                raise ActionError(501, "not_implemented", "git.commit is reserved for v3.4.")
+            record = self._preview_git_commit(params)
+        elif action == "coach.apply_rule":
             record = self._preview_apply_rule(params)
         elif action in ("skill.disable", "skill.enable"):
             record = self._preview_skill_toggle(action, params)
+        elif action == "skill.set_category":
+            record = self._preview_skill_set_category(params)
+        elif action == "skill.batch_toggle":
+            record = self._preview_skill_batch_toggle(params)
+        elif action == "repos.set_roots":
+            record = self._preview_repos_set_roots(params)
         elif action == "quota.set":
             record = self._preview_quota_set(params)
         elif action == "quota.calibrate":
@@ -586,13 +1108,17 @@ class ActionEngine:
             return self.gemini_md_path
         if act in ("quota.set", "quota.calibrate"):
             return self.quota_config_path
+        if act == "skill.set_category":
+            return self.skill_categories_path
+        if act == "repos.set_roots":
+            return self.repos_config_path
         raise ActionError(400, "unsupported_undo", f"Unsupported file action '{act}'.")
 
     def _resolve_move_dirs(self, entry: dict[str, Any]) -> tuple[Path, Path]:
         meta = entry.get("meta") or {}
         source = meta.get("source")
         slug = meta.get("slug")
-        if source not in ("Personal", "Community Pack") or not isinstance(slug, str) or ".." in slug or not SLUG_RE.match(slug):
+        if source not in ("Personal", "Community Pack") or not isinstance(slug, str) or ".." in slug or not FOLDER_SLUG_RE.match(slug):
             raise ActionError(400, "unsupported_undo", "Invalid skill move metadata in audit log.")
         active_dir = self.skill_roots[source] / slug
         disabled_dir = Path(str(self.skill_roots[source]) + "-disabled") / slug
@@ -601,6 +1127,24 @@ class ActionEngine:
         if entry.get("action") == "skill.enable":
             return disabled_dir, active_dir
         raise ActionError(400, "unsupported_undo", f"Unsupported move action '{entry.get('action')}'.")
+
+    def _resolve_batch_move_dirs(self, entry: dict[str, Any]) -> tuple[Path, Path, list[str]]:
+        meta = entry.get("meta") or {}
+        source = meta.get("source")
+        op = meta.get("op")
+        slugs = meta.get("slugs")
+        if source != "Community Pack" or op not in ("disable", "enable") or not isinstance(slugs, list) or not slugs:
+            raise ActionError(400, "unsupported_undo", "Invalid batch skill move metadata in audit log.")
+        clean_slugs: list[str] = []
+        for s in slugs:
+            if not isinstance(s, str) or ".." in s or not FOLDER_SLUG_RE.match(s):
+                raise ActionError(400, "unsupported_undo", "Invalid skill slug in batch audit metadata.")
+            clean_slugs.append(s)
+        active_root = self.skill_roots["Community Pack"]
+        disabled_root = Path(str(active_root) + "-disabled")
+        if op == "disable":
+            return active_root, disabled_root, clean_slugs
+        return disabled_root, active_root, clean_slugs
 
     def apply(self, preview_id: str) -> dict[str, Any]:
         if not isinstance(preview_id, str) or not preview_id.strip():
@@ -647,6 +1191,79 @@ class ActionEngine:
                     "backup": backup_masked,
                     "summary": record["summary"],
                     "meta": record.get("meta", {}),
+                }
+            elif record["kind"] == "batch_folder_move":
+                src_root: Path = record["src_root"]
+                dst_root: Path = record["dst_root"]
+                folder_names: list[str] = list(record["folder_names"])
+                for fname in folder_names:
+                    sdir = src_root / fname
+                    ddir = dst_root / fname
+                    if not sdir.is_dir() or ddir.exists():
+                        raise ActionError(
+                            409,
+                            "target_changed",
+                            f"Skill folder state for '{fname}' changed since preview.",
+                        )
+                dst_root.mkdir(parents=True, exist_ok=True)
+                moved_pairs: list[tuple[Path, Path]] = []
+                try:
+                    for fname in folder_names:
+                        sdir = src_root / fname
+                        ddir = dst_root / fname
+                        try:
+                            os.replace(sdir, ddir)
+                        except OSError:
+                            shutil.move(str(sdir), str(ddir))
+                        moved_pairs.append((sdir, ddir))
+                except OSError as exc:
+                    for sdir, ddir in reversed(moved_pairs):
+                        try:
+                            if ddir.is_dir() and not sdir.exists():
+                                shutil.move(str(ddir), str(sdir))
+                        except OSError:
+                            pass
+                    raise ActionError(500, "batch_move_failed", f"Batch skill move failed: {exc}") from exc
+
+                entry = {
+                    "id": action_id,
+                    "ts": ts_iso,
+                    "kind": "batch_folder_move",
+                    "action": record["action"],
+                    "target_label": record["target_label"],
+                    "before_sha": record["base_sha256"],
+                    "after_sha": record["after_sha256"],
+                    "backup": None,
+                    "summary": record["summary"],
+                    "meta": record.get("meta", {}),
+                }
+            elif record["kind"] == "git_commit":
+                repo_dir: Path = record["repo_dir"]
+                files = list(record["files"])
+                if self._read_repo_head(repo_dir) != record["head_before"]:
+                    raise ActionError(409, "target_changed", "Repository HEAD changed since preview. Please preview again.")
+                if record["head_before"] != "root":
+                    self._run_git(repo_dir, ["reset", "--quiet"], timeout=4.0)
+                r_add = self._run_git(repo_dir, ["add", "--", *files], timeout=6.0)
+                if r_add.returncode != 0:
+                    raise ActionError(500, "git_add_failed", f"git add failed: {(r_add.stderr or r_add.stdout).strip()[:200]}")
+                r_com = self._run_git(repo_dir, ["commit", "-m", record["subject"], "-m", record["body"]], timeout=8.0)
+                if r_com.returncode != 0:
+                    raise ActionError(500, "git_commit_failed", f"git commit failed: {(r_com.stderr or r_com.stdout).strip()[:200]}")
+                head_after = self._read_repo_head(repo_dir)
+                meta = dict(record.get("meta") or {})
+                meta["commit_sha"] = head_after
+                entry = {
+                    "id": action_id,
+                    "ts": ts_iso,
+                    "kind": "git_commit",
+                    "action": record["action"],
+                    "target_label": record["target_label"],
+                    "before_sha": record["head_before"],
+                    "after_sha": head_after,
+                    "backup": None,
+                    "summary": record["summary"],
+                    "meta": meta,
                 }
             else:
                 src_dir: Path = record["src_dir"]
@@ -731,6 +1348,43 @@ class ActionEngine:
                     os.replace(dst_dir, src_dir)
                 except OSError:
                     shutil.move(str(dst_dir), str(src_dir))
+            elif kind == "batch_folder_move":
+                orig_src_root, orig_dst_root, slugs = self._resolve_batch_move_dirs(target_entry)
+                for fname in slugs:
+                    sdir = orig_src_root / fname
+                    ddir = orig_dst_root / fname
+                    if not ddir.is_dir() or sdir.exists():
+                        raise ActionError(
+                            409,
+                            "target_changed_since_apply",
+                            f"Cannot undo batch move: folder state for '{fname}' changed after apply.",
+                        )
+                orig_src_root.mkdir(parents=True, exist_ok=True)
+                reverted: list[tuple[Path, Path]] = []
+                try:
+                    for fname in slugs:
+                        sdir = orig_src_root / fname
+                        ddir = orig_dst_root / fname
+                        try:
+                            os.replace(ddir, sdir)
+                        except OSError:
+                            shutil.move(str(ddir), str(sdir))
+                        reverted.append((sdir, ddir))
+                except OSError as exc:
+                    for sdir, ddir in reversed(reverted):
+                        try:
+                            if sdir.is_dir() and not ddir.exists():
+                                shutil.move(str(sdir), str(ddir))
+                        except OSError:
+                            pass
+                    raise ActionError(500, "batch_undo_failed", f"Failed to undo batch move: {exc}") from exc
+            elif kind == "git_commit":
+                ok_undo, repo_dir, reason = self._can_undo_git_commit(target_entry)
+                if not ok_undo or not repo_dir:
+                    raise ActionError(409, "cannot_undo_commit", reason or "Commit cannot be undone safely.")
+                r_rst = self._run_git(repo_dir, ["reset", "--soft", "HEAD~1"], timeout=6.0)
+                if r_rst.returncode != 0:
+                    raise ActionError(500, "git_reset_failed", f"git reset --soft HEAD~1 failed: {(r_rst.stderr or '').strip()[:200]}")
             else:
                 raise ActionError(400, "unsupported_undo", f"Unknown action kind '{kind}'.")
 
@@ -758,6 +1412,14 @@ class ActionEngine:
                         elif entry.get("kind") == "folder_move":
                             src_dir, dst_dir = self._resolve_move_dirs(entry)
                             can_undo = dst_dir.is_dir() and not src_dir.exists()
+                        elif entry.get("kind") == "batch_folder_move":
+                            orig_src_root, orig_dst_root, slugs = self._resolve_batch_move_dirs(entry)
+                            can_undo = all(
+                                (orig_dst_root / n).is_dir() and not (orig_src_root / n).exists()
+                                for n in slugs
+                            )
+                        elif entry.get("kind") == "git_commit":
+                            can_undo, _rd, _rsn = self._can_undo_git_commit(entry)
                     except ActionError:
                         can_undo = False
                 out.append({
@@ -863,3 +1525,98 @@ class ActionEngine:
             elif "id" in obj:
                 entries.append(obj)
         return entries, undone_ids
+
+
+class GhStatusCache:
+    """Opt-in 5-minute cached GitHub CLI PR & CI checker for v3.4 Repos tab."""
+
+    TTL_SEC = 300.0
+
+    def __init__(
+        self,
+        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        gh_resolver: Callable[[], str | None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.runner = runner
+        self.gh_resolver = gh_resolver or (lambda: shutil.which("gh"))
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def check(self, git_repos: list[dict[str, Any]], force: bool = False) -> dict[str, Any]:
+        gh_bin = self.gh_resolver()
+        if not gh_bin:
+            return {
+                "gh_available": False,
+                "repos": {},
+                "message": "GitHub CLI (gh) not found on PATH.",
+                "checked_at": datetime.datetime.now().strftime("%H:%M:%S"),
+            }
+
+        now_m = self.clock()
+        out_repos: dict[str, Any] = {}
+        for r in git_repos or []:
+            slug = str(r.get("remote_slug") or "").strip()
+            rname = str(r.get("name") or "")
+            if not slug or not rname:
+                continue
+            with self._lock:
+                cached = self._cache.get(slug)
+            if cached and not force and (now_m - cached[0]) < self.TTL_SEC:
+                out_repos[rname] = {**cached[1], "cached": True}
+                continue
+
+            prs: list[dict[str, Any]] = []
+            ci: dict[str, Any] | None = None
+            err = ""
+            try:
+                rp = self.runner(
+                    [gh_bin, "pr", "list", "--repo", slug, "--state", "open", "--limit", "5", "--json", "number,title,headRefName,url"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5.0,
+                )
+                if rp.returncode == 0:
+                    parsed = json.loads(rp.stdout or "[]")
+                    if isinstance(parsed, list):
+                        prs = parsed[:5]
+                else:
+                    err = (rp.stderr or rp.stdout or "gh error").strip()[:120]
+
+                rr = self.runner(
+                    [gh_bin, "run", "list", "--repo", slug, "--limit", "1", "--json", "status,conclusion,name,headBranch,url"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5.0,
+                )
+                if rr.returncode == 0:
+                    r_parsed = json.loads(rr.stdout or "[]")
+                    if isinstance(r_parsed, list) and r_parsed:
+                        ci = r_parsed[0]
+            except Exception as exc:
+                err = str(exc)[:120]
+
+            entry = {
+                "remote_slug": slug,
+                "open_prs": len(prs),
+                "prs": prs,
+                "ci": ci,
+                "error": err,
+                "cached": False,
+            }
+            with self._lock:
+                self._cache[slug] = (self.clock(), entry)
+            out_repos[rname] = entry
+
+        return {
+            "gh_available": True,
+            "repos": out_repos,
+            "checked_at": datetime.datetime.now().strftime("%H:%M:%S"),
+        }

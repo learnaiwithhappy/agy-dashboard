@@ -11,6 +11,7 @@ const STORAGE_KEYS = {
   legacyBookmarks: "agy_skills_explorer_stars_v1",
   coachState: "agy.coach.state",
   activeTab: "agy.v3.active_tab",
+  welcomeDismissed: "agy.v3.welcome_dismissed",
 };
 
 function readInitialPayload() {
@@ -65,6 +66,7 @@ export const state = {
   activeTab: localStorage.getItem(STORAGE_KEYS.activeTab) || "home",
   bookmarks: loadBookmarks(),
   coachHandled: loadCoachState(),
+  welcomeDismissed: localStorage.getItem(STORAGE_KEYS.welcomeDismissed) === "1",
 
   // Coach view filters
   coachFilter: "all",
@@ -79,10 +81,20 @@ export const state = {
   // Skills faceted view filters
   skillsQuery: "",
   skillsSort: "recommended",
-  skillsStatusSet: new Set(),   // "used" | "unused" | "bookmarked"
+  skillsStatusSet: new Set(),   // "recommended" | "used" | "unused" | "disabled" | "hidden_budget" | "bookmarked"
   skillsSourceSet: new Set(),   // "Personal" | "Plugin" | "Curated CLI" | "Community Pack"
   skillsCategorySet: new Set(), // category labels
   skillsLimit: 48,
+  skillsPacksOpen: false,
+  audioStatus: null,
+  audioFormat: "brief",
+  audioSelectedFile: "",
+
+  // Pro Repos & MCP filters (v3.4)
+  reposAccountFilter: "all",
+  reposGhStatus: null,
+  reposGhLoading: false,
+  expandedMcpServer: "",
 };
 
 export function setData(nextPayload) {
@@ -114,6 +126,11 @@ export function setAutoRefresh(enabled) {
 export function setActiveTab(tabId) {
   state.activeTab = tabId;
   localStorage.setItem(STORAGE_KEYS.activeTab, tabId);
+}
+
+export function setWelcomeDismissed(dismissed) {
+  state.welcomeDismissed = Boolean(dismissed);
+  localStorage.setItem(STORAGE_KEYS.welcomeDismissed, state.welcomeDismissed ? "1" : "0");
 }
 
 export function toggleBookmark(skillId) {

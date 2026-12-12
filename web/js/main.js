@@ -17,6 +17,8 @@ import {
   initModalEvents,
   syncProTabsVisibility,
   registerBookmarkCallback,
+  registerRefreshCallback,
+  registerUiRenderCallback,
 } from "./ui.js";
 import { renderHome } from "./home.js";
 import { renderUsage } from "./usage.js";
@@ -34,10 +36,15 @@ function syncHeaderControls() {
   const dirtyRepos = Number(state.data.dirty_repos_count || 0);
   const mcpTotal = (state.data.mcp_servers || []).length + (state.data.plugins || []).length;
 
+  const skillsMeta = state.data.skills_budget_meta;
   document.getElementById("pillHome").textContent = openActions.length ? `${openActions.length} next` : "OK";
   document.getElementById("pillUsage").textContent = w5 ? `${w5.pct}%` : "0%";
   document.getElementById("pillCoach").textContent = String(openActions.length);
-  document.getElementById("pillSkills").textContent = fmtNum((state.data.skills || []).length);
+  document.getElementById("pillSkills").textContent = fmtNum(
+    skillsMeta && typeof skillsMeta.enabled_count === "number"
+      ? skillsMeta.enabled_count
+      : (state.data.skills || []).length
+  );
   document.getElementById("pillRepos").textContent = dirtyRepos > 0 ? `${dirtyRepos} dirty` : "Clean";
   document.getElementById("pillMcp").textContent = String(mcpTotal);
 
@@ -71,8 +78,8 @@ export function renderAll() {
   renderHome(renderAll, refreshCb);
   renderUsage(refreshCb);
   renderCoach(renderAll, refreshCb);
-  renderSkills();
-  renderRepos();
+  renderSkills(refreshCb);
+  renderRepos(refreshCb);
   renderMcp();
 }
 
@@ -106,7 +113,9 @@ async function refreshNow(silent = false) {
 
 function boot() {
   setTheme(state.theme);
-  registerBookmarkCallback(() => renderSkills());
+  registerBookmarkCallback(() => renderSkills(() => refreshNow(true)));
+  registerRefreshCallback(() => refreshNow(true));
+  registerUiRenderCallback(() => renderAll());
   initTabs();
   initTooltips();
   initGlossaryDrawer();

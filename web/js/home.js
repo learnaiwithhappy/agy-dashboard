@@ -1,6 +1,6 @@
 // AGY Dashboard v3 — Home Tab (Layout B: Focus Cards — 2-Column Action-First Split)
 
-import { state, getOpenPlaybookCards, toggleCoachCardState } from "./state.js";
+import { state, getOpenPlaybookCards, setWelcomeDismissed, toggleCoachCardState } from "./state.js";
 import {
   esc,
   fmtK,
@@ -228,6 +228,45 @@ function renderHomeTipCard(tipPayload) {
   `;
 }
 
+function hmRenderWelcomeCard(canAct) {
+  if (state.welcomeDismissed) return "";
+  return `
+    <section class="card-panel welcome-card" aria-label="Welcome quick-start guide">
+      <div class="panel-head" style="margin-bottom:6px;">
+        <div class="panel-title-row">
+          <h2 class="panel-title">Welcome to AGY Dashboard v3</h2>
+          <span class="tag-chip">3-Step Quick Start</span>
+        </div>
+        <button type="button" class="btn btn-sm" id="dismissWelcomeBtn" aria-label="Dismiss welcome guide">Dismiss ✕</button>
+      </div>
+      <p class="so-what" style="margin-bottom:12px;">Three quick steps to get the most out of your Gemini Neon / Carbon / Hydrogen and Claude subscriptions.</p>
+      <div class="welcome-steps-grid">
+        <div class="action-card">
+          <div class="action-title">1. Calibrate Quota</div>
+          <p class="action-why">Run <code>/usage</code> in Antigravity once, then match your 5-hour &amp; weekly gauges to your plan.</p>
+          <div class="action-foot">
+            <button type="button" class="btn btn-primary btn-sm" data-home-cal-pool="gemini" data-home-cal-win="5h" ${canAct ? "" : 'disabled title="Live mode only"'}>Calibrate Quota</button>
+          </div>
+        </div>
+        <div class="action-card">
+          <div class="action-title">2. Meet Whiteboard &amp; /compact</div>
+          <p class="action-why">Context is your chat whiteboard. Past 70% (~105K tok), run <code>/compact</code> to shrink token burn by 60–75%.</p>
+          <div class="action-foot">
+            <button type="button" class="btn btn-sm" data-copy-cmd="/compact">Copy /compact</button>
+          </div>
+        </div>
+        <div class="action-card">
+          <div class="action-title">3. Try Your #1 Coach Fix</div>
+          <p class="action-why">Copy an evidence-backed prompt below or apply a permanent rule to <code>GEMINI.md</code> with 1-click Undo.</p>
+          <div class="action-foot">
+            <button type="button" class="btn btn-sm" data-goto-tab="coach">Open Coach →</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
 export function renderHome(onStateChange, onLiveRefresh) {
   const root = document.getElementById("panel-home");
   if (!root) return;
@@ -346,6 +385,8 @@ export function renderHome(onStateChange, onLiveRefresh) {
       </div>
       ${renderStatusPill(hero.status, hero.pill.replace(/^[✓▲◆]\s*/, ""))}
     </div>
+
+    ${hmRenderWelcomeCard(canAct)}
 
     <div class="split-focus">
       <!-- Primary 65% Action & Story Column -->
@@ -466,5 +507,11 @@ export function renderHome(onStateChange, onLiveRefresh) {
   });
   root.querySelectorAll("[data-tip-op]").forEach((btn) => {
     btn.onclick = () => updateTipFlow(btn.dataset.tipOp, btn.dataset.tipId || "", refreshCb);
+  });
+  document.getElementById("dismissWelcomeBtn")?.addEventListener("click", () => {
+    setWelcomeDismissed(true);
+    showToast("Welcome guide dismissed — replay anytime from Glossary ?");
+    if (onStateChange) onStateChange();
+    else renderHome(onStateChange, onLiveRefresh);
   });
 }
