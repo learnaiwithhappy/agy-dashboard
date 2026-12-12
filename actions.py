@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import agy_cli
+
 COACH_RULES_HEADING = "## AGY Dashboard Coach Rules"
 CARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -123,6 +125,12 @@ class ActionEngine:
         repo_lookup: Callable[[str], Path | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime.datetime] | None = None,
+        mcp_config_path: Path | None = None,
+        plugins_config_path: Path | None = None,
+        plugins_dir: Path | None = None,
+        mcp_toggler: Callable[[str, bool], str] | None = None,
+        plugin_toggler: Callable[[str, bool], str] | None = None,
+        conversations_compactor: Callable[..., str] | None = None,
     ) -> None:
         self.state_dir = Path(state_dir)
         self.gemini_md_path = Path(gemini_md_path)
@@ -133,6 +141,12 @@ class ActionEngine:
         self.repo_lookup = repo_lookup
         self.clock = clock
         self.wall_clock = wall_clock or _default_wall_clock
+        self._mcp_config_path_override = Path(mcp_config_path) if mcp_config_path is not None else None
+        self._plugins_config_path_override = Path(plugins_config_path) if plugins_config_path is not None else None
+        self._plugins_dir_override = Path(plugins_dir) if plugins_dir is not None else None
+        self.mcp_toggler = mcp_toggler or agy_cli.run_mcp_toggle
+        self.plugin_toggler = plugin_toggler or agy_cli.run_plugin_toggle
+        self.conversations_compactor = conversations_compactor or agy_cli.run_conversations_compact
 
         self.quota_config_path = self.state_dir / "quota_config.json"
         self.tips_state_path = self.state_dir / "tips_state.json"
@@ -1069,6 +1083,185 @@ class ActionEngine:
         return True, repo_dir, ""
 
     # ------------------------------------------------------------------ #
+    # Native `agy` CLI Toggles & Conversation Compactor (v4.3)
+    # ------------------------------------------------------------------ #
+
+    def _get_mcp_config_path(self) -> Path:
+        if self._mcp_config_path_override is not None:
+            return self._mcp_config_path_override
+        import collectors
+        return Path(collectors.MCP_CONFIG_PATH)
+
+    def _get_plugins_config_path(self) -> Path:
+        if self._plugins_config_path_override is not None:
+            return self._plugins_config_path_override
+        import collectors
+        if collectors.PLUGINS_CONFIG_PATH != collectors._ORIG_PLUGINS_CONFIG_PATH:
+            return Path(collectors.PLUGINS_CONFIG_PATH)
+        return self._get_plugins_dir().parent / "config.json"
+
+    def _get_plugins_dir(self) -> Path:
+        if self._plugins_dir_override is not None:
+            return self._plugins_dir_override
+        import collectors
+        return Path(collectors.PLUGINS_DIR)
+
+    def _preview_mcp_toggle(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            server = agy_cli.validate_slug(params.get("server"), "server")
+        except agy_cli.AgyCliError as exc:
+            raise ActionError(exc.status, exc.code, exc.message) from exc
+
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ActionError(400, "invalid_params", "enabled must be a boolean.")
+
+        mcp_cfg_path = self._get_mcp_config_path()
+        if not mcp_cfg_path.is_file():
+            raise ActionError(404, "mcp_config_missing", "Configured MCP file ~/.gemini/config/mcp_config.json not found.")
+
+        raw = mcp_cfg_path.read_bytes()
+        base_sha = _sha256_bytes(raw)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ActionError(400, "corrupt_mcp_config", f"mcp_config.json is invalid JSON: {exc}") from exc
+
+        servers = doc.get("mcpServers") if isinstance(doc, dict) else None
+        srv_cfg = servers.get(server) if isinstance(servers, dict) else None
+        if not isinstance(srv_cfg, dict):
+            raise ActionError(404, "mcp_not_found", f"MCP server '{server}' not found in mcp_config.json.")
+
+        # Never read .mcp_secrets.json or inspect/copy env, headers, args, url, or command.
+        cur_disabled = bool(srv_cfg.get("disabled", False))
+        cur_enabled = not cur_disabled
+        if cur_enabled == enabled:
+            state_lbl = "enabled" if enabled else "disabled"
+            raise ActionError(409, "no_change", f"MCP server '{server}' is already {state_lbl}.")
+
+        new_disabled = not enabled
+        old_lbl = "Enabled" if cur_enabled else "Disabled"
+        new_lbl = "Enabled" if enabled else "Disabled"
+        target_label = "~/.gemini/config/mcp_config.json"
+        diff = (
+            f"--- a/{target_label}\n"
+            f"+++ b/{target_label}\n"
+            f"- mcpServers.{server}.disabled: {str(cur_disabled).lower()} ({old_lbl})\n"
+            f"+ mcpServers.{server}.disabled: {str(new_disabled).lower()} ({new_lbl})\n"
+        )
+        verb = "Enable" if enabled else "Disable"
+        return {
+            "kind": "mcp_toggle",
+            "action": "mcp.toggle",
+            "summary": f"{verb} MCP server '{server}'",
+            "target_path": mcp_cfg_path,
+            "target_label": target_label,
+            "base_sha256": base_sha,
+            "orig_bytes": raw,
+            "diff": diff,
+            "warnings": [],
+            "meta": {"server": server, "enabled": enabled},
+        }
+
+    def _preview_plugin_toggle(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            plugin = agy_cli.validate_slug(params.get("plugin"), "plugin")
+        except agy_cli.AgyCliError as exc:
+            raise ActionError(exc.status, exc.code, exc.message) from exc
+
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ActionError(400, "invalid_params", "enabled must be a boolean.")
+
+        cfg_path = self._get_plugins_config_path()
+        plugins_dir = self._get_plugins_dir()
+
+        if cfg_path.is_file():
+            raw: bytes | None = cfg_path.read_bytes()
+            base_sha = _sha256_bytes(raw)
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise ActionError(400, "corrupt_config", f"config.json is invalid JSON: {exc}") from exc
+        else:
+            raw = None
+            base_sha = "absent"
+            doc = {}
+
+        plugins_map = doc.get("plugins") if isinstance(doc, dict) else None
+        in_cfg = isinstance(plugins_map, dict) and plugin in plugins_map
+        in_dir = plugins_dir.is_dir() and (plugins_dir / plugin).is_dir()
+        if not in_cfg and not in_dir:
+            raise ActionError(404, "plugin_not_found", f"Plugin '{plugin}' not found.")
+
+        p_entry = plugins_map.get(plugin) if isinstance(plugins_map, dict) else None
+        cur_enabled = bool(p_entry.get("enabled", True)) if isinstance(p_entry, dict) else True
+        if cur_enabled == enabled:
+            state_lbl = "enabled" if enabled else "disabled"
+            raise ActionError(409, "no_change", f"Plugin '{plugin}' is already {state_lbl}.")
+
+        target_label = "~/.gemini/config/config.json"
+        diff = (
+            f"--- a/{target_label}\n"
+            f"+++ b/{target_label}\n"
+            f"- plugins.{plugin}.enabled: {str(cur_enabled).lower()}\n"
+            f"+ plugins.{plugin}.enabled: {str(enabled).lower()}\n"
+        )
+        verb = "Enable" if enabled else "Disable"
+        return {
+            "kind": "plugin_toggle",
+            "action": "plugin.toggle",
+            "summary": f"{verb} plugin '{plugin}'",
+            "target_path": cfg_path,
+            "target_label": target_label,
+            "base_sha256": base_sha,
+            "orig_bytes": raw,
+            "diff": diff,
+            "warnings": [],
+            "meta": {"plugin": plugin, "enabled": enabled},
+        }
+
+    def _preview_conversations_compact(self, params: dict[str, Any]) -> dict[str, Any]:
+        import collectors
+
+        try:
+            ids = agy_cli.validate_conversation_ids(params.get("ids"))
+        except agy_cli.AgyCliError as exc:
+            raise ActionError(exc.status, exc.code, exc.message) from exc
+
+        try:
+            dry_out = self.conversations_compactor(ids, dry_run=True, undo=False)
+        except agy_cli.AgyCliError as exc:
+            raise ActionError(exc.status, exc.code, exc.message) from exc
+
+        if re.search(r"\bMatched\s+0\b|no\s+matching\s+conversations", dry_out or "", re.I):
+            raise ActionError(409, "nothing_to_compact", "No eligible idle conversations matched for compaction.")
+
+        norm_out = (dry_out or "").replace("\\", "/")
+        home_fwd = str(collectors.HOME).replace("\\", "/")
+        masked_out = re.sub(re.escape(home_fwd), "~", norm_out, flags=re.I) if home_fwd else norm_out
+        target_label = "~/.gemini/antigravity-cli/conversations"
+        diff_lines = [
+            f"--- preview: `agy conversations compact --dry-run` ({len(ids)} id{'s' if len(ids) != 1 else ''})",
+            f"+++ target:  {target_label}",
+            *[f"+ {ln}" for ln in masked_out.splitlines() if ln.strip()],
+        ]
+        return {
+            "kind": "conversations_compact",
+            "action": "conversations.compact",
+            "summary": f"Compact {len(ids)} idle conversation{'s' if len(ids) != 1 else ''}",
+            "target_label": target_label,
+            "ids": ids,
+            "base_sha256": f"ready:{len(ids)}",
+            "after_sha256": f"compacted:{len(ids)}",
+            "diff": "\n".join(diff_lines) + "\n",
+            "warnings": [
+                "Originals are kept in ~/.gemini/antigravity-cli/conversations_precompact and can be restored with 1-click Undo."
+            ],
+            "meta": {"ids": ids, "count": len(ids)},
+        }
+
+    # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
 
@@ -1096,6 +1289,12 @@ class ActionEngine:
             record = self._preview_quota_set(params)
         elif action == "quota.calibrate":
             record = self._preview_quota_calibrate(params)
+        elif action == "mcp.toggle":
+            record = self._preview_mcp_toggle(params)
+        elif action == "plugin.toggle":
+            record = self._preview_plugin_toggle(params)
+        elif action == "conversations.compact":
+            record = self._preview_conversations_compact(params)
         else:
             raise ActionError(400, "unknown_action", f"Unknown action: {action}")
 
@@ -1112,6 +1311,10 @@ class ActionEngine:
             return self.skill_categories_path
         if act == "repos.set_roots":
             return self.repos_config_path
+        if act == "mcp.toggle":
+            return self._get_mcp_config_path()
+        if act == "plugin.toggle":
+            return self._get_plugins_config_path()
         raise ActionError(400, "unsupported_undo", f"Unsupported file action '{act}'.")
 
     def _resolve_move_dirs(self, entry: dict[str, Any]) -> tuple[Path, Path]:
@@ -1237,6 +1440,63 @@ class ActionEngine:
                     "summary": record["summary"],
                     "meta": record.get("meta", {}),
                 }
+            elif record["kind"] in ("mcp_toggle", "plugin_toggle"):
+                target: Path = record["target_path"]
+                current_sha = _sha256_bytes(target.read_bytes()) if target.exists() else "absent"
+                if current_sha != record["base_sha256"]:
+                    raise ActionError(
+                        409,
+                        "target_changed",
+                        f"Target {record['target_label']} changed since preview. Please preview again.",
+                    )
+
+                if record.get("orig_bytes") is not None:
+                    self.backups_dir.mkdir(parents=True, exist_ok=True)
+                    bak_name = f"{ts_slug}-{action_id}-{target.name}.bak"
+                    bak_path = self.backups_dir / bak_name
+                    _atomic_write_bytes(bak_path, record["orig_bytes"])
+                    backup_masked = f"~/.agy-dashboard/backups/{bak_name}"
+
+                meta = dict(record.get("meta") or {})
+                try:
+                    if record["kind"] == "mcp_toggle":
+                        self.mcp_toggler(str(meta["server"]), bool(meta["enabled"]))
+                    else:
+                        self.plugin_toggler(str(meta["plugin"]), bool(meta["enabled"]))
+                except agy_cli.AgyCliError as exc:
+                    raise ActionError(exc.status, exc.code, exc.message) from exc
+
+                after_sha = _sha256_bytes(target.read_bytes()) if target.exists() else "absent"
+                entry = {
+                    "id": action_id,
+                    "ts": ts_iso,
+                    "kind": record["kind"],
+                    "action": record["action"],
+                    "target_label": record["target_label"],
+                    "before_sha": record["base_sha256"],
+                    "after_sha": after_sha,
+                    "backup": backup_masked,
+                    "summary": record["summary"],
+                    "meta": meta,
+                }
+            elif record["kind"] == "conversations_compact":
+                ids = list(record["ids"])
+                try:
+                    self.conversations_compactor(ids, dry_run=False, undo=False)
+                except agy_cli.AgyCliError as exc:
+                    raise ActionError(exc.status, exc.code, exc.message) from exc
+                entry = {
+                    "id": action_id,
+                    "ts": ts_iso,
+                    "kind": "conversations_compact",
+                    "action": record["action"],
+                    "target_label": record["target_label"],
+                    "before_sha": record["base_sha256"],
+                    "after_sha": record["after_sha256"],
+                    "backup": None,
+                    "summary": record["summary"],
+                    "meta": dict(record.get("meta") or {}),
+                }
             elif record["kind"] == "git_commit":
                 repo_dir: Path = record["repo_dir"]
                 files = list(record["files"])
@@ -1315,7 +1575,7 @@ class ActionEngine:
                 raise ActionError(409, "already_undone", f"Action '{action_id}' has already been undone.")
 
             kind = target_entry.get("kind")
-            if kind == "file_write":
+            if kind in ("file_write", "mcp_toggle", "plugin_toggle"):
                 target = self._resolve_file_target(target_entry)
                 current_sha = _sha256_bytes(target.read_bytes()) if target.exists() else "absent"
                 if current_sha != target_entry.get("after_sha"):
@@ -1378,6 +1638,13 @@ class ActionEngine:
                         except OSError:
                             pass
                     raise ActionError(500, "batch_undo_failed", f"Failed to undo batch move: {exc}") from exc
+            elif kind == "conversations_compact":
+                meta = target_entry.get("meta") or {}
+                try:
+                    ids = agy_cli.validate_conversation_ids(meta.get("ids"))
+                    self.conversations_compactor(ids, dry_run=False, undo=True)
+                except agy_cli.AgyCliError as exc:
+                    raise ActionError(exc.status, exc.code, exc.message) from exc
             elif kind == "git_commit":
                 ok_undo, repo_dir, reason = self._can_undo_git_commit(target_entry)
                 if not ok_undo or not repo_dir:
@@ -1405,10 +1672,13 @@ class ActionEngine:
                 can_undo = False
                 if not is_undone:
                     try:
-                        if entry.get("kind") == "file_write":
+                        if entry.get("kind") in ("file_write", "mcp_toggle", "plugin_toggle"):
                             tpath = self._resolve_file_target(entry)
                             cur_sha = _sha256_bytes(tpath.read_bytes()) if tpath.is_file() else "absent"
                             can_undo = cur_sha == entry.get("after_sha")
+                        elif entry.get("kind") == "conversations_compact":
+                            meta = entry.get("meta") or {}
+                            can_undo = isinstance(meta.get("ids"), list) and len(meta.get("ids")) > 0
                         elif entry.get("kind") == "folder_move":
                             src_dir, dst_dir = self._resolve_move_dirs(entry)
                             can_undo = dst_dir.is_dir() and not src_dir.exists()

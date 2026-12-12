@@ -28,7 +28,7 @@ import { renderCoach } from "./coach.js";
 import { renderSkills } from "./skills.js";
 import { renderRepos } from "./repos.js";
 import { renderMcp } from "./mcp.js";
-import { initActionUI } from "./actions.js";
+import { actionsEnabled, initActionUI } from "./actions.js";
 import {
   tmInit,
   tmOnDataUpdated,
@@ -36,6 +36,62 @@ import {
   tmStagePrompt,
   tmExitCockpit,
 } from "./terminal.js";
+
+let mnSseSource = null;
+let mnSseTimer = null;
+let mnRefreshInFlight = false;
+
+function mnUpdateLiveBadge(sseActive) {
+  const liveBadge = document.getElementById("headerLiveBadge");
+  if (!liveBadge || document.body.classList.contains("is-offline-snapshot")) return;
+  liveBadge.className = "status-pill status-ok";
+  liveBadge.innerHTML = sseActive
+    ? `<span class="status-glyph" aria-hidden="true">✓</span> Live · SSE`
+    : `<span class="status-glyph" aria-hidden="true">✓</span> Live`;
+}
+
+function mnInitSseStream() {
+  if (!actionsEnabled() || typeof EventSource !== "function") return;
+  if (mnSseSource) {
+    try {
+      mnSseSource.close();
+    } catch (_e) {
+      // ignore
+    }
+    mnSseSource = null;
+  }
+  const es = new EventSource("/api/events");
+  mnSseSource = es;
+
+  es.addEventListener("ready", () => {
+    state.sseConnected = true;
+    mnUpdateLiveBadge(true);
+  });
+
+  es.addEventListener("update", () => {
+    if (!state.autoRefresh || document.hidden) return;
+    clearTimeout(mnSseTimer);
+    mnSseTimer = setTimeout(() => {
+      if (!mnRefreshInFlight) {
+        refreshNow(true);
+      }
+    }, 500);
+  });
+
+  es.addEventListener("error", () => {
+    state.sseConnected = false;
+    mnUpdateLiveBadge(false);
+  });
+
+  window.addEventListener("beforeunload", () => {
+    clearTimeout(mnSseTimer);
+    try {
+      es.close();
+    } catch (_e) {
+      // ignore
+    }
+  });
+}
 
 function syncHeaderControls() {
   document.getElementById("activeModelTop").textContent = state.data.active_model || "Unknown";
@@ -89,11 +145,13 @@ export function renderAll() {
   renderCoach(renderAll, refreshCb);
   renderSkills(refreshCb);
   renderRepos(refreshCb);
-  renderMcp();
+  renderMcp(refreshCb);
   tmOnDataUpdated();
 }
 
 async function refreshNow(silent = false) {
+  if (mnRefreshInFlight) return;
+  mnRefreshInFlight = true;
   const btn = document.getElementById("refreshBtn");
   if (!silent && btn) {
     btn.disabled = true;
@@ -114,6 +172,7 @@ async function refreshNow(silent = false) {
     }
     if (!silent) showToast("Offline snapshot — run agy_dashboard.py --serve for live polling");
   } finally {
+    mnRefreshInFlight = false;
     if (!silent && btn) {
       btn.disabled = false;
       btn.textContent = "Refresh";
@@ -134,6 +193,7 @@ function boot() {
   initModalEvents();
   initActionUI(() => refreshNow(true));
   tmInit(renderAll, () => refreshNow(true));
+  mnInitSseStream();
 
   document.getElementById("refreshBtn")?.addEventListener("click", () => refreshNow(false));
 

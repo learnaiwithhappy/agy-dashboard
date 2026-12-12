@@ -8,8 +8,77 @@ import {
   renderStatusPill,
   renderTickMeter,
   renderInfoBtn,
+  showToast,
 } from "./util.js";
-import { actionsEnabled, openCalibrateModal } from "./actions.js";
+import {
+  actionsEnabled,
+  openCalibrateModal,
+  syncLiveQuotaFlow,
+  fetchIdleConversations,
+  previewAndApplyAction,
+} from "./actions.js";
+
+function usgRenderCompactorCard(canAct) {
+  const data = state.idleConvsData;
+  const loading = Boolean(state.idleConvsLoading);
+  const selected = state.idleConvsSelected || new Set();
+  const convs = Array.isArray(data?.conversations) ? data.conversations : [];
+  const compactableIds = convs.filter((c) => c.compactable).map((c) => c.id);
+  const selectedValid = [...selected].filter((id) => compactableIds.includes(id));
+
+  let bodyHtml = `<p class="meter-caption">Idle until clicked — click <strong>Scan Idle Disk Usage</strong> to inspect <code>~/.gemini/antigravity-cli/conversations</code> via <code>agy conversations list</code>.</p>`;
+  if (loading) {
+    bodyHtml = `<p class="meter-caption">Scanning saved Antigravity conversations...</p>`;
+  } else if (data && data.agy_available === false) {
+    bodyHtml = `<p class="meter-caption">${esc(data.message || "Antigravity CLI (agy) not found on this machine.")}</p>`;
+  } else if (data && convs.length === 0) {
+    bodyHtml = `<p class="meter-caption">✓ No large saved conversations found.</p>`;
+  } else if (data && convs.length > 0) {
+    const rowsHtml = convs
+      .map((c, idx) => {
+        const titleTxt = state.streamSafe ? `Conversation #${idx + 1} [Stream-Safe]` : c.title;
+        const checked = selectedValid.includes(c.id) ? " checked" : "";
+        const dis = !c.compactable || !canAct ? " disabled" : "";
+        return `
+          <label class="compactor-row">
+            <span class="compactor-left">
+              <input type="checkbox" data-conv-check="${esc(c.id)}"${checked}${dis} />
+              <span style="min-width:0;">
+                <strong style="font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(titleTxt)}</strong>
+                <span class="meter-unit mono">${esc(c.short_id)} · ${esc(c.modified)} · ${esc(c.status)}</span>
+              </span>
+            </span>
+            <span class="tag-chip mono tabular">${esc(c.size)}</span>
+          </label>
+        `;
+      })
+      .join("");
+
+    bodyHtml = `
+      <div class="compactor-toolbar">
+        <span class="meter-caption tabular"><strong>${fmtNum(data.total_count || convs.length)}</strong> saved conversations · <strong>${esc(data.total_size || "0 B")}</strong> total on disk</span>
+        <button type="button" class="btn btn-primary btn-sm tm-live-only" id="usgCompactBtn" ${selectedValid.length && canAct ? "" : "disabled"}>Preview &amp; Compact Selected (${selectedValid.length})</button>
+      </div>
+      <div class="compactor-list">${rowsHtml}</div>
+    `;
+  }
+
+  return `
+    <div class="card-panel">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <h2 class="panel-title">Idle Conversation Disk Compactor</h2>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          ${data && data.ok ? `<span class="tag-chip tabular">${esc(data.total_size || "0 B")} total</span>` : ""}
+          <button type="button" class="btn btn-sm tm-live-only" id="usgScanConvsBtn" ${canAct && !loading ? "" : "disabled"}>${loading ? "Scanning..." : data ? "Rescan Disk Usage" : "Scan Idle Disk Usage"}</button>
+        </div>
+      </div>
+      <p class="so-what">So what: Shrink idle conversation caches safely while keeping reversible backups in <code>conversations_precompact</code> (1-click Undo supported).</p>
+      ${bodyHtml}
+    </div>
+  `;
+}
 
 export function renderUsage(onRefresh) {
   const root = document.getElementById("panel-usage");
@@ -47,6 +116,9 @@ export function renderUsage(onRefresh) {
     .map((w) => {
       const stTxt =
         w.status === "critical" ? `Critical ${w.pct}%` : w.status === "warn" ? `Warm ${w.pct}%` : `Healthy ${w.pct}%`;
+      const liveBadge = w.live_synced
+        ? `<span class="tag-chip">✓ Live${w.reset_in ? ` · Resets in ${esc(w.reset_in)}` : ""}</span>`
+        : "";
       return `
         <div class="card-panel card-panel-sm">
           <div class="panel-head">
@@ -60,11 +132,11 @@ export function renderUsage(onRefresh) {
           <div class="meter-block">
             <div class="meter-figure">
               <span class="meter-big">${w.used.toFixed(2)} <span class="meter-unit">/ ${w.limit.toFixed(1)} est. cr</span></span>
-              <span class="meter-unit">${w.remaining.toFixed(2)} cr left</span>
+              <span class="meter-unit">${w.live_synced ? `${w.live_remaining_pct}% left` : `${w.remaining.toFixed(2)} cr left`}</span>
             </div>
             ${renderTickMeter(w.pct, w.status)}
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;">
-              <span class="meter-caption">${fmtNum(w.turns)} turns · ${fmtK(w.tokens)} est. tokens</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap;">
+              <span class="meter-caption">${fmtNum(w.turns)} turns · ${fmtK(w.tokens)} est. tokens ${liveBadge}</span>
               ${canAct ? `<button type="button" class="btn btn-sm" data-cal-pool="gemini" data-cal-win="${esc(w.key)}">Calibrate</button>` : `<button type="button" class="btn btn-sm" disabled title="Live mode only">Calibrate</button>`}
             </div>
           </div>
@@ -76,14 +148,18 @@ export function renderUsage(onRefresh) {
   const claudeCardsHtml = claudeWindows
     .map((cw) => {
       const calibrated = cw.limit_tokens !== null && cw.limit_tokens !== undefined;
-      const stTxt = !calibrated
+      const hasMeter = calibrated || Boolean(cw.live_synced);
+      const stTxt = !hasMeter
         ? "Not calibrated yet"
         : cw.status === "critical"
         ? `Critical ${cw.pct}%`
         : cw.status === "warn"
         ? `Warm ${cw.pct}%`
         : `Healthy ${cw.pct}%`;
-      const pillKind = !calibrated ? "ok" : cw.status;
+      const pillKind = !hasMeter ? "ok" : cw.status;
+      const liveBadge = cw.live_synced
+        ? `<span class="tag-chip">✓ Live${cw.reset_in ? ` · Resets in ${esc(cw.reset_in)}` : ""}</span>`
+        : "";
       return `
         <div class="card-panel card-panel-sm">
           <div class="panel-head">
@@ -91,21 +167,21 @@ export function renderUsage(onRefresh) {
               <h2 class="panel-title">${esc(cw.label)}</h2>
               ${renderInfoBtn("weekly_7d")}
             </div>
-            ${calibrated ? renderStatusPill(pillKind, stTxt) : `<span class="tag-chip">${esc(stTxt)}</span>`}
+            ${hasMeter ? renderStatusPill(pillKind, stTxt) : `<span class="tag-chip">${esc(stTxt)}</span>`}
           </div>
           <p class="so-what" style="margin-bottom:10px;">Separate Claude / GPT quota pool tracked in estimated tokens.</p>
           <div class="meter-block">
             <div class="meter-figure">
               <span class="meter-big">${fmtK(cw.used_tokens)} <span class="meter-unit">${calibrated ? `/ ${fmtK(cw.limit_tokens)} est. tok` : "est. tokens used"}</span></span>
-              <span class="meter-unit">${calibrated ? `${fmtK(cw.remaining_tokens)} est. left` : `${fmtNum(cw.turns)} turns`}</span>
+              <span class="meter-unit">${cw.live_synced ? `${cw.live_remaining_pct}% left` : calibrated ? `${fmtK(cw.remaining_tokens)} est. left` : `${fmtNum(cw.turns)} turns`}</span>
             </div>
             ${
-              calibrated
+              hasMeter
                 ? renderTickMeter(cw.pct, cw.status)
-                : `<div class="meter-caption">Run <code>/usage</code> in Antigravity and click <strong>Calibrate</strong> to set your estimated ceiling.</div>`
+                : `<div class="meter-caption">Run <code>/usage</code> or click <strong>Sync Live Quota</strong> above to populate live percentages.</div>`
             }
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;">
-              <span class="meter-caption">${fmtNum(cw.turns)} turns · ${esc(cw.sub)}</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap;">
+              <span class="meter-caption">${fmtNum(cw.turns)} turns · ${esc(cw.sub)} ${liveBadge}</span>
               ${canAct ? `<button type="button" class="btn btn-sm" data-cal-pool="claude" data-cal-win="${esc(cw.key)}">Calibrate</button>` : `<button type="button" class="btn btn-sm" disabled title="Live mode only">Calibrate</button>`}
             </div>
           </div>
@@ -300,8 +376,20 @@ export function renderUsage(onRefresh) {
       </div>
     `;
 
+  const liveSync = state.data.quota_meta?.live_sync || null;
+  const syncStatusHtml = liveSync
+    ? `<span><strong>Live Quota Sync:</strong> Last synced ${liveSync.age_mins}m ago via <code>agy usage --json</code>${liveSync.stale ? ` ${renderStatusPill("warn", "Stale (>6h)")}` : ` ${renderStatusPill("ok", "Active")}`}</span>`
+    : `<span class="meter-caption"><strong>Live Quota Sync:</strong> Not synced yet — manual Calibrate ceilings active until you sync with <code>agy usage</code>.</span>`;
+
   root.innerHTML = `
     <div class="stack-md">
+      <div class="quota-sync-bar tm-live-only">
+        <div>${syncStatusHtml}</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" id="usageQuotaSyncBtn" ${canAct && !state.quotaSyncLoading ? "" : "disabled"}>${state.quotaSyncLoading ? "Syncing (agy usage)..." : "↻ Sync Live Quota (agy usage)"}</button>
+        </div>
+      </div>
+
       <div class="grid-3">${winCardsHtml}</div>
       ${claudeCardsHtml ? `<div class="grid-2">${claudeCardsHtml}</div>` : ""}
 
@@ -394,11 +482,57 @@ export function renderUsage(onRefresh) {
 
         <div style="margin-top:16px;">${toolsTableHtml}</div>
       </div>
+
+      ${usgRenderCompactorCard(canAct)}
     </div>
   `;
 
   root.querySelectorAll("[data-cal-pool]").forEach((btn) => {
     btn.onclick = () =>
       openCalibrateModal(btn.dataset.calPool || "gemini", btn.dataset.calWin || "5h", onRefresh);
+  });
+  document.getElementById("usageQuotaSyncBtn")?.addEventListener("click", () => {
+    syncLiveQuotaFlow(true, onRefresh);
+  });
+  document.getElementById("usgScanConvsBtn")?.addEventListener("click", async () => {
+    state.idleConvsLoading = true;
+    renderUsage(onRefresh);
+    try {
+      const res = await fetchIdleConversations(20, "size");
+      state.idleConvsData = res;
+      state.idleConvsSelected = new Set();
+    } catch (err) {
+      showToast(err.message || "Failed to scan idle conversations");
+    } finally {
+      state.idleConvsLoading = false;
+      renderUsage(onRefresh);
+    }
+  });
+  root.querySelectorAll("[data-conv-check]").forEach((cb) => {
+    cb.onchange = () => {
+      const cid = cb.dataset.convCheck;
+      if (!cid) return;
+      if (cb.checked) state.idleConvsSelected.add(cid);
+      else state.idleConvsSelected.delete(cid);
+      const compactBtn = document.getElementById("usgCompactBtn");
+      const count = state.idleConvsSelected.size;
+      if (compactBtn) {
+        compactBtn.disabled = count === 0;
+        compactBtn.textContent = `Preview & Compact Selected (${count})`;
+      }
+    };
+  });
+  document.getElementById("usgCompactBtn")?.addEventListener("click", () => {
+    const ids = [...(state.idleConvsSelected || [])];
+    if (!ids.length) return;
+    previewAndApplyAction("conversations.compact", { ids }, "Compacted conversations", async () => {
+      try {
+        state.idleConvsData = await fetchIdleConversations(20, "size");
+        state.idleConvsSelected = new Set();
+      } catch (_e) {
+        // Ignore rescan error after compact
+      }
+      if (onRefresh) await onRefresh();
+    });
   });
 }

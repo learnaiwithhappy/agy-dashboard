@@ -10,6 +10,7 @@ import {
 } from "./util.js";
 import { openSkillModalBySlug } from "./ui.js";
 import { tmStagePrompt } from "./terminal.js";
+import { actionsEnabled, previewAndApplyAction } from "./actions.js";
 
 function mpRenderToolDrawer(server) {
   if (state.expandedMcpServer !== server.name) return "";
@@ -44,9 +45,10 @@ function mpRenderToolDrawer(server) {
   return `<div class="mcp-tool-drawer">${rows}</div>`;
 }
 
-export function renderMcp() {
+export function renderMcp(onRefresh) {
   const root = document.getElementById("panel-mcp");
   if (!root) return;
+  const canAct = actionsEnabled();
 
   const servers = state.data.mcp_servers || [];
   const plugins = state.data.plugins || [];
@@ -87,6 +89,9 @@ export function renderMcp() {
                 <button type="button" class="btn btn-sm" data-mcp-toggle="${esc(m.name)}" aria-expanded="${isOpen ? "true" : "false"}">
                   ${isOpen ? "Hide Tools" : `Inspect Tools (${fmtNum(m.tools_count || 0)})`}
                 </button>
+                <button type="button" class="btn btn-sm tm-live-only" data-mcp-power="${esc(m.name)}" data-mcp-next="${m.enabled ? "0" : "1"}" ${canAct ? "" : "disabled"}>
+                  ${m.enabled ? "Disable Server" : "Enable Server"}
+                </button>
               </div>
               ${mpRenderToolDrawer(m)}
             </div>
@@ -99,6 +104,7 @@ export function renderMcp() {
     ? plugins
         .map((p) => {
           const slugs = p.skill_slugs || [];
+          const pEnabled = p.enabled !== false;
           const chips = slugs
             .slice(0, 6)
             .map((sl) => `<button type="button" class="try-chip" data-plugin-skill="${esc(sl)}">/${esc(sl)}</button>`)
@@ -110,6 +116,7 @@ export function renderMcp() {
                 <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                   <span class="tag-chip tabular">${fmtNum(p.skills)} skill${p.skills === 1 ? "" : "s"}</span>
                   <span class="tag-chip tabular">${fmtNum(p.used_count_30d || 0)} loads (30d)</span>
+                  ${pEnabled ? renderStatusPill("ok", "Enabled") : renderStatusPill("warn", "Disabled")}
                 </div>
               </div>
               <div class="meter-caption">${p.has_rules ? "Includes plugin rules · " : ""}Installed in <code>~/.gemini/config/plugins</code>${p.last_used ? ` · Last used: ${esc(p.last_used)}` : ""}</div>
@@ -117,6 +124,9 @@ export function renderMcp() {
               <div class="action-foot">
                 <button type="button" class="btn btn-primary btn-sm tm-live-only" data-mcp-stage="${esc(p.starter_prompt || `Use the ${p.name} plugin`)}">▶ Send to Terminal</button>
                 <button type="button" class="btn btn-sm" data-mcp-copy="${esc(p.starter_prompt || `Use the ${p.name} plugin`)}">Copy Starter Prompt</button>
+                <button type="button" class="btn btn-sm tm-live-only" data-plugin-power="${esc(p.name)}" data-plugin-next="${pEnabled ? "0" : "1"}" ${canAct ? "" : "disabled"}>
+                  ${pEnabled ? "Disable Plugin" : "Enable Plugin"}
+                </button>
               </div>
             </div>
           `;
@@ -170,5 +180,23 @@ export function renderMcp() {
   });
   root.querySelectorAll("[data-plugin-skill]").forEach((btn) => {
     btn.onclick = () => openSkillModalBySlug(btn.dataset.pluginSkill);
+  });
+  root.querySelectorAll("[data-mcp-power]").forEach((btn) => {
+    btn.onclick = () =>
+      previewAndApplyAction(
+        "mcp.toggle",
+        { server: btn.dataset.mcpPower, enabled: btn.dataset.mcpNext === "1" },
+        "Updated MCP config",
+        onRefresh
+      );
+  });
+  root.querySelectorAll("[data-plugin-power]").forEach((btn) => {
+    btn.onclick = () =>
+      previewAndApplyAction(
+        "plugin.toggle",
+        { plugin: btn.dataset.pluginPower, enabled: btn.dataset.pluginNext === "1" },
+        "Updated plugin config",
+        onRefresh
+      );
   });
 }

@@ -14,7 +14,7 @@ import {
   showToast,
 } from "./util.js";
 import { activateTab, openSkillModalBySlug } from "./ui.js";
-import { actionsEnabled, applyCoachRuleFlow, openCalibrateModal, updateTipFlow } from "./actions.js";
+import { actionsEnabled, applyCoachRuleFlow, openCalibrateModal, updateTipFlow, syncLiveQuotaFlow } from "./actions.js";
 import { tmStagePrompt } from "./terminal.js";
 
 function buildHeadline(w5, ctx, openCards) {
@@ -383,6 +383,12 @@ export function renderHome(onStateChange, onLiveRefresh) {
     w5.status === "critical" ? `Critical ${w5.pct}%` : w5.status === "warn" ? `Pacing ${w5.pct}%` : `Plenty of room · ${w5.pct}%`;
   const w7StatusLabel =
     w7.status === "critical" ? `Critical ${w7.pct}%` : w7.status === "warn" ? `Halfway+ ${w7.pct}%` : `Healthy · ${w7.pct}%`;
+  const liveSync = state.data.quota_meta?.live_sync || null;
+  const w5LiveMeta = w5.live_synced
+    ? `✓ Live${w5.reset_in ? ` · Resets in ${esc(w5.reset_in)}` : ""}${liveSync ? ` · Synced ${liveSync.age_mins}m ago` : ""}`
+    : `${fmtNum(w5.turns)} turns (${fmtK(w5.tokens)} tok) in the last 5h.`;
+  const w7LiveNote = w7.live_synced && w7.reset_in ? ` · Gemini resets in ${esc(w7.reset_in)}` : "";
+  const cw7LiveNote = cw7 && cw7.live_synced ? ` · ${cw7.live_remaining_pct}% left` : "";
 
   root.innerHTML = `
     <div class="hero-banner">
@@ -443,9 +449,10 @@ export function renderHome(onStateChange, onLiveRefresh) {
               <span class="meter-unit">${w5.remaining.toFixed(2)} cr left</span>
             </div>
             ${renderTickMeter(w5.pct, w5.status)}
-            <div class="meter-caption">${fmtNum(w5.turns)} turns (${fmtK(w5.tokens)} tok) in the last 5h.</div>
+            <div class="meter-caption">${w5LiveMeta}</div>
           </div>
-          <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+          <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-sm tm-live-only" data-home-quota-sync="1" ${state.quotaSyncLoading ? "disabled" : ""}>${state.quotaSyncLoading ? "Syncing..." : "↻ Sync Live Quota"}</button>
             ${canAct ? `<button type="button" class="btn btn-sm" data-home-cal-pool="gemini" data-home-cal-win="5h">Calibrate</button>` : `<button type="button" class="btn btn-sm" disabled title="Live mode only">Calibrate</button>`}
           </div>
         </div>
@@ -466,7 +473,7 @@ export function renderHome(onStateChange, onLiveRefresh) {
             </div>
             ${renderTickMeter(w7.pct, w7.status)}
             <div class="meter-caption">
-              Gemini pool: ${fmtNum(w7.turns)} turns · Claude/GPT pool: <strong>${fmtNum(claudeTurns7d)} turns</strong>${cw7 && cw7.pct !== null ? ` (${cw7.pct}% of est. ceiling)` : cw7 ? ` (${fmtK(cw7.used_tokens)} est. tok · uncalibrated)` : " (0 Gemini cr)"}.
+              Gemini pool: ${fmtNum(w7.turns)} turns${w7LiveNote} · Claude/GPT pool: <strong>${fmtNum(claudeTurns7d)} turns</strong>${cw7 && cw7.pct !== null ? ` (${cw7.pct}%${cw7LiveNote})` : cw7 ? ` (${fmtK(cw7.used_tokens)} est. tok · uncalibrated)` : " (0 Gemini cr)"}.
             </div>
           </div>
           <div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
@@ -510,6 +517,9 @@ export function renderHome(onStateChange, onLiveRefresh) {
   root.querySelectorAll("[data-home-cal-pool]").forEach((btn) => {
     btn.onclick = () =>
       openCalibrateModal(btn.dataset.homeCalPool || "gemini", btn.dataset.homeCalWin || "5h", refreshCb);
+  });
+  root.querySelectorAll("[data-home-quota-sync]").forEach((btn) => {
+    btn.onclick = () => syncLiveQuotaFlow(false, refreshCb);
   });
   root.querySelectorAll("[data-home-done]").forEach((btn) => {
     btn.onclick = () => {

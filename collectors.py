@@ -17,6 +17,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import agy_cli
 import coach
 
 HOME = Path.home()
@@ -39,6 +40,10 @@ REPOS_CONFIG_PATH = AGY_STATE_DIR / "repos_config.json"
 _ORIG_REPOS_CONFIG_PATH = REPOS_CONFIG_PATH
 MCP_SCHEMAS_DIR = GEMINI_DIR / "antigravity-cli" / "mcp"
 _ORIG_MCP_SCHEMAS_DIR = MCP_SCHEMAS_DIR
+PLUGINS_CONFIG_PATH = GEMINI_DIR / "config" / "config.json"
+_ORIG_PLUGINS_CONFIG_PATH = PLUGINS_CONFIG_PATH
+LIVE_QUOTA_SYNC_PATH = AGY_STATE_DIR / "live_quota_sync.json"
+_ORIG_LIVE_QUOTA_SYNC_PATH = LIVE_QUOTA_SYNC_PATH
 SKILLS_PROMPT_BUDGET = 250
 COACH_LOOKBACK_DAYS = 14
 CONVENTIONAL_COMMIT_RE = re.compile(
@@ -1268,6 +1273,20 @@ def collect_mcp_and_plugins(
         except Exception:
             pass
 
+    plugins_state: dict[str, Any] = {}
+    plugins_cfg_path = (
+        PLUGINS_CONFIG_PATH
+        if PLUGINS_CONFIG_PATH != _ORIG_PLUGINS_CONFIG_PATH
+        else (PLUGINS_DIR.parent / "config.json")
+    )
+    if plugins_cfg_path.is_file():
+        try:
+            cfg_doc = json.loads(plugins_cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("plugins"), dict):
+                plugins_state = cfg_doc["plugins"]
+        except Exception:
+            plugins_state = {}
+
     plugins: list[dict[str, Any]] = []
     if PLUGINS_DIR.exists():
         for pdir in sorted(PLUGINS_DIR.iterdir()):
@@ -1296,8 +1315,11 @@ def collect_mcp_and_plugins(
                 if slugs
                 else f"Review the {pdir.name} plugin rules and help me with "
             )
+            p_cfg = plugins_state.get(pdir.name)
+            p_enabled = bool(p_cfg.get("enabled", True)) if isinstance(p_cfg, dict) else True
             plugins.append({
                 "name": pdir.name,
+                "enabled": p_enabled,
                 "skills": len(slugs),
                 "skill_slugs": slugs[:12],
                 "has_rules": (pdir / "rules").exists(),
@@ -1608,6 +1630,22 @@ def load_tips_state() -> dict[str, Any]:
     return {"completed": [], "muted": [], "skipped_by_date": {}, "muted_all": False}
 
 
+def load_live_quota_sync() -> dict[str, Any] | None:
+    """Read cached `agy usage --json` snapshot from disk (never runs a subprocess)."""
+    sync_path = (
+        LIVE_QUOTA_SYNC_PATH
+        if LIVE_QUOTA_SYNC_PATH != _ORIG_LIVE_QUOTA_SYNC_PATH
+        else (AGY_STATE_DIR / "live_quota_sync.json")
+    )
+    if not sync_path.is_file():
+        return None
+    try:
+        doc = json.loads(sync_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    return doc if isinstance(doc, dict) and isinstance(doc.get("pools"), dict) else None
+
+
 def build_dashboard_payload() -> dict[str, Any]:
     cfg = load_quota_config()
     active_model = detect_active_model()
@@ -1729,7 +1767,16 @@ def build_dashboard_payload() -> dict[str, Any]:
         "claude_preset": str(claude_pool_cfg.get("preset", "custom")),
         "calibrations_count": len(calibrations),
         "last_calibration": calibrations[-1] if calibrations else None,
+        "live_sync": None,
     }
+    agy_cli.overlay_live_quota(
+        window_cards,
+        claude_window_cards,
+        quota_meta,
+        load_live_quota_sync(),
+        warn_pct=warn_pct,
+        crit_pct=crit_pct,
+    )
 
     return {
         "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

@@ -59,6 +59,32 @@ export async function postAction(path, body) {
   return data;
 }
 
+export async function syncLiveQuotaFlow(force = false, onRefresh = null) {
+  if (!actionsEnabled()) {
+    showToast("Live mode only — run agy_dashboard.py --serve");
+    return null;
+  }
+  if (state.quotaSyncLoading) return null;
+  state.quotaSyncLoading = true;
+  if (onRefresh) await onRefresh().catch(() => {});
+  try {
+    const res = await postAction("/api/quota/sync", { force: Boolean(force) });
+    showToast(res.cached ? "Live quota loaded (10m cache ✓)" : "Live quota synced from agy usage ✓");
+    return res;
+  } catch (err) {
+    showToast(err.message || "Live quota sync failed");
+    return null;
+  } finally {
+    state.quotaSyncLoading = false;
+    if (onRefresh) await onRefresh();
+  }
+}
+
+export async function fetchIdleConversations(limit = 20, sort = "size") {
+  const qs = `limit=${encodeURIComponent(String(limit))}&sort=${encodeURIComponent(String(sort))}`;
+  return fetchWithToken(`/api/conversations/idle?${qs}`);
+}
+
 async function fetchActionHistory() {
   const token = readActionToken();
   if (!token) {

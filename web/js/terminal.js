@@ -21,7 +21,7 @@ import {
   copyToClipboard,
   showToast,
 } from "./util.js";
-import { actionsEnabled, fetchWithToken, postAction, applyCoachRuleFlow } from "./actions.js";
+import { actionsEnabled, fetchWithToken, postAction, applyCoachRuleFlow, syncLiveQuotaFlow } from "./actions.js";
 
 const TM_MAX_SESSIONS = 3;
 let tmSlots = [];
@@ -805,13 +805,21 @@ function tmRenderCockpitRails() {
   const ctx = state.data.active_ctx;
   const hs = state.data.habits_score;
 
-  const claudeRemPct = cw7 && cw7.pct !== null && cw7.pct !== undefined ? Math.max(0, Math.round(100 - cw7.pct)) : null;
+  const claudeRemPct =
+    cw7 && cw7.live_synced
+      ? Math.round(Number(cw7.live_remaining_pct ?? 0))
+      : cw7 && cw7.pct !== null && cw7.pct !== undefined
+      ? Math.max(0, Math.round(100 - cw7.pct))
+      : null;
   const claudePill =
     claudeRemPct === null
       ? renderStatusPill("ok", `${fmtNum(cw7?.turns || 0)}t uncal.`)
       : claudeRemPct < 50
-      ? renderStatusPill("warn", `${claudeRemPct}% reserve`)
-      : renderStatusPill("ok", `${claudeRemPct}% reserve`);
+      ? renderStatusPill("warn", `${claudeRemPct}% left`)
+      : renderStatusPill("ok", `${claudeRemPct}% left`);
+  const liveSync = state.data.quota_meta?.live_sync || null;
+  const w5ResetTxt = w5.live_synced && w5.reset_in ? ` · ${esc(w5.reset_in)}` : "";
+  const w7ResetTxt = w7.live_synced && w7.reset_in ? ` · ${esc(w7.reset_in)}` : "";
 
   const wbPct = ctx ? (ctx.state === "compacted_pending" ? 25 : Number(ctx.pct || 0)) : 0;
   const wbPill = !ctx
@@ -846,17 +854,21 @@ function tmRenderCockpitRails() {
       </div>
       <div class="meter-figure">
         <span class="meter-unit">Gemini 5h Burst</span>
-        <strong class="mono tabular">${w5.used.toFixed(1)} / ${w5.limit.toFixed(1)}</strong>
+        <strong class="mono tabular">${w5.used.toFixed(1)} / ${w5.limit.toFixed(1)}${w5ResetTxt}</strong>
       </div>
       ${renderTickMeter(w5.pct, w5.status)}
       <div class="meter-figure" style="margin-top:6px;">
         <span class="meter-unit">Gemini 7d Weekly</span>
-        <strong class="mono tabular">${w7.pct}%</strong>
+        <strong class="mono tabular">${w7.pct}%${w7ResetTxt}</strong>
       </div>
       ${renderTickMeter(w7.pct, w7.status)}
       <div class="meter-figure" style="margin-top:6px;">
-        <span class="meter-unit">Claude Pool</span>
+        <span class="meter-unit">Claude Pool${cw7 && cw7.live_synced && cw7.reset_in ? ` (${esc(cw7.reset_in)})` : ""}</span>
         ${claudePill}
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
+        <span class="meter-unit">${liveSync ? `Synced ${liveSync.age_mins}m ago` : "Offline estimate"}</span>
+        <button type="button" class="btn btn-sm tm-live-only" id="ckSyncQuotaBtn" ${state.quotaSyncLoading ? "disabled" : ""}>${state.quotaSyncLoading ? "Syncing..." : "↻ Sync Live Quota"}</button>
       </div>
     </div>
 
@@ -967,6 +979,7 @@ function tmRenderCockpitRails() {
   `;
 
   document.getElementById("ckStageCompactBtn")?.addEventListener("click", () => tmStagePrompt("/compact"));
+  document.getElementById("ckSyncQuotaBtn")?.addEventListener("click", () => syncLiveQuotaFlow(false, tmRefreshCb));
   right.querySelectorAll("[data-ck-stage-card]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const card = (state.data.coach_playbook || []).find((c) => c.id === btn.dataset.ckStageCard);

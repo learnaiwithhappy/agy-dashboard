@@ -15,6 +15,7 @@ import argparse
 import base64
 import hmac
 import json
+import queue
 import re
 import secrets
 import sys
@@ -75,9 +76,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import actions  # noqa: E402
+import agy_cli  # noqa: E402
 import audio_briefing  # noqa: E402
 import collectors  # noqa: E402
 import pty_bridge  # noqa: E402
+import sse_watcher  # noqa: E402
 import ws_stdlib  # noqa: E402
 
 
@@ -292,6 +295,9 @@ def make_handler(
     repos_provider: Callable[[], list[dict[str, Any]]] | None = None,
     terminal_enabled: bool = True,
     terminal_manager: pty_bridge.TerminalSessionManager | None = None,
+    quota_syncer: agy_cli.QuotaSyncCache | None = None,
+    sse_hub: sse_watcher.TranscriptSseHub | None = None,
+    conversations_lister: Callable[..., dict[str, Any]] | None = None,
 ):
     allowed_port = int(port)
     expected_token = secrets.token_urlsafe(32) if token is None else token
@@ -316,9 +322,16 @@ def make_handler(
     term_mgr = terminal_manager or pty_bridge.TerminalSessionManager(
         allowed_roots_provider=_default_terminal_roots(repos_fn),
     )
+    quota_mgr = quota_syncer or agy_cli.QuotaSyncCache(state_dir=action_engine.state_dir)
+    active_sse_hub = sse_hub or sse_watcher.TranscriptSseHub(
+        brain_dir=collectors.BRAIN_DIR,
+        state_dir=action_engine.state_dir,
+    )
+    convs_lister = conversations_lister or agy_cli.list_idle_conversations
 
     class DashboardHandler(BaseHTTPRequestHandler):
         terminal_manager = term_mgr
+        sse_hub = active_sse_hub
 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
@@ -439,6 +452,52 @@ def make_handler(
                 session.detach()
                 streamer.close()
 
+        def _handle_sse_events(self) -> None:
+            """Stream debounced local transcript & state updates over loopback-gated SSE."""
+            client_ip = str(self.client_address[0] if self.client_address else "")
+            if client_ip not in LOOPBACK_CLIENT_IPS:
+                self._send_err(403, "not_loopback", "SSE connections are only accepted from this machine.")
+                return
+            sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                self._send_err(403, "cross_site_blocked", "Cross-site event stream requests are forbidden.")
+                return
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in allowed_origins:
+                self._send_err(403, "bad_origin", "Invalid Origin header.")
+                return
+
+            self.close_connection = True
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", CSP_HEADER)
+            self.end_headers()
+
+            q = active_sse_hub.subscribe()
+            try:
+                self.wfile.write(sse_watcher.format_sse_event("ready", {"ok": True}))
+                self.wfile.flush()
+                while True:
+                    try:
+                        evt = q.get(timeout=active_sse_hub.keepalive_sec)
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        continue
+                    if evt is None:
+                        break
+                    self.wfile.write(sse_watcher.format_sse_event("update", evt))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                active_sse_hub.unsubscribe(q)
+
         def do_OPTIONS(self) -> None:
             if not self._check_host():
                 return
@@ -472,6 +531,27 @@ def make_handler(
                     self._send_err(405, "method_not_allowed", "Use POST for terminal session endpoints.")
                     return
                 self._send_err(404, "not_found", "Unknown terminal endpoint.")
+                return
+
+            if path == "/api/events":
+                self._handle_sse_events()
+                return
+
+            if path == "/api/conversations/idle":
+                if not self._check_token():
+                    return
+                qs_raw = self.path.split("?", 1)[1] if "?" in self.path else ""
+                qparams = urllib.parse.parse_qs(qs_raw)
+                raw_lim = (qparams.get("limit") or ["20"])[0]
+                try:
+                    lim = int(raw_lim)
+                except ValueError:
+                    lim = 20
+                sort_key = str((qparams.get("sort") or ["size"])[0])
+                try:
+                    self._send_json(200, convs_lister(limit=lim, sort=sort_key))
+                except agy_cli.AgyCliError as exc:
+                    self._send_err(exc.status, exc.code, exc.message)
                 return
 
             if path == "/api/action/history":
@@ -520,6 +600,7 @@ def make_handler(
                 "/api/action/tip",
                 "/api/audio/generate",
                 "/api/repos/gh_status",
+                "/api/quota/sync",
             ):
                 self._send_err(405, "method_not_allowed", "Use POST for action endpoints.")
                 return
@@ -563,6 +644,7 @@ def make_handler(
                 "/api/action/tip",
                 "/api/audio/generate",
                 "/api/repos/gh_status",
+                "/api/quota/sync",
                 *TERMINAL_POST_PATHS,
             ):
                 self._send_err(404, "not_found", "Unknown POST endpoint.")
@@ -633,6 +715,15 @@ def make_handler(
                         self._send_err(400, "invalid_params", "Apply requires 'preview_id' string.")
                         return
                     res = action_engine.apply(pid)
+                    active_sse_hub.broadcast("action_applied", [f"action:{res.get('action_id', '')}"])
+                    self._send_json(200, res)
+                elif path == "/api/quota/sync":
+                    try:
+                        res = quota_mgr.sync(force=bool(body.get("force", False)))
+                    except agy_cli.AgyCliError as exc:
+                        self._send_err(exc.status, exc.code, exc.message)
+                        return
+                    active_sse_hub.broadcast("quota_synced", ["state:live_quota_sync.json"])
                     self._send_json(200, res)
                 elif path == "/api/action/tip":
                     op = body.get("op")
@@ -658,6 +749,7 @@ def make_handler(
                         self._send_err(400, "invalid_params", "Undo requires 'action_id' string.")
                         return
                     res = action_engine.undo(aid)
+                    active_sse_hub.broadcast("action_undone", [f"undo:{aid}"])
                     self._send_json(200, res)
             except actions.ActionError as exc:
                 self._send_err(exc.status, exc.code, exc.message)
@@ -700,6 +792,7 @@ def main() -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            handler_cls.sse_hub.shutdown()
             handler_cls.terminal_manager.shutdown_all()
             server.server_close()
 

@@ -116,6 +116,13 @@ export const state = {
   terminalBlurred: localStorage.getItem(STORAGE_KEYS.terminalBlurred) === "1",
   terminalDrawerWidth: Number(localStorage.getItem(STORAGE_KEYS.terminalDrawerWidth) || 0) || null,
   copilotMuted: loadCopilotMuted(),
+
+  // Native CLI Live Controls & SSE state (v4.3)
+  quotaSyncLoading: false,
+  idleConvsData: null,
+  idleConvsLoading: false,
+  idleConvsSelected: new Set(),
+  sseConnected: false,
 };
 
 export function setData(nextPayload) {
