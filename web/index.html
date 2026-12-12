@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/css/tokens.css" />
   <link rel="stylesheet" href="/static/css/base.css" />
   <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/vendor/xterm.css" />
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -29,6 +30,8 @@
       </div>
 
       <div class="header-utils" role="toolbar" aria-label="Dashboard controls">
+        <button type="button" class="btn btn-toggle tm-live-only" id="terminalToggleBtn" aria-pressed="false" title="Toggle Split-Pane AGY Terminal (Ctrl+`)">&gt;_ Terminal</button>
+        <button type="button" class="btn btn-toggle tm-live-only" id="cockpitToggleBtn" aria-pressed="false" title="Switch to 3-Column Cockpit Mode">Cockpit</button>
         <button type="button" class="btn btn-primary" id="refreshBtn" title="Refresh local transcripts and git health now">Refresh</button>
         <button type="button" class="btn btn-toggle" id="autoRefreshBtn" aria-pressed="true" title="Automatically poll local stats every 30 seconds">Auto 30s: ON</button>
         <button type="button" class="btn btn-toggle" id="streamSafeBtn" aria-pressed="false" title="Mask local paths, prompt titles, and repo names for screen sharing">Stream-Safe: OFF</button>
@@ -71,14 +74,106 @@
     </nav>
   </header>
 
-  <main id="mainContent" class="app-shell">
-    <section role="tabpanel" id="panel-home" aria-labelledby="tab-home" class="tab-panel"></section>
-    <section role="tabpanel" id="panel-usage" aria-labelledby="tab-usage" class="tab-panel" hidden></section>
-    <section role="tabpanel" id="panel-coach" aria-labelledby="tab-coach" class="tab-panel" hidden></section>
-    <section role="tabpanel" id="panel-skills" aria-labelledby="tab-skills" class="tab-panel" hidden></section>
-    <section role="tabpanel" id="panel-repos" aria-labelledby="tab-repos" class="tab-panel" hidden></section>
-    <section role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" class="tab-panel" hidden></section>
-  </main>
+  <div class="workspace-shell" id="workspaceShell">
+    <aside class="cockpit-rail cockpit-left-rail" id="cockpitLeftRail" aria-label="Cockpit Fuel and Whiteboard HUD" hidden></aside>
+
+    <main id="mainContent" class="app-shell">
+      <section role="tabpanel" id="panel-home" aria-labelledby="tab-home" class="tab-panel"></section>
+      <section role="tabpanel" id="panel-usage" aria-labelledby="tab-usage" class="tab-panel" hidden></section>
+      <section role="tabpanel" id="panel-coach" aria-labelledby="tab-coach" class="tab-panel" hidden></section>
+      <section role="tabpanel" id="panel-skills" aria-labelledby="tab-skills" class="tab-panel" hidden></section>
+      <section role="tabpanel" id="panel-repos" aria-labelledby="tab-repos" class="tab-panel" hidden></section>
+      <section role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" class="tab-panel" hidden></section>
+    </main>
+
+    <div class="terminal-resizer" id="terminalResizer" role="separator" aria-orientation="vertical" aria-label="Resize terminal drawer" aria-valuemin="320" aria-valuemax="960" aria-valuenow="560" tabindex="0" hidden></div>
+
+    <aside class="terminal-pane" id="terminalPane" aria-label="Embedded AGY Terminal" hidden>
+      <div class="tm-header">
+        <div class="tm-tabs" id="tmTabStrip" role="tablist" aria-label="AGY Terminal Sessions"></div>
+        <div class="tm-header-actions">
+          <button type="button" class="btn btn-sm" id="tmBlurBtn" aria-pressed="false" title="Blur terminal output for screen sharing">Blur Curtain</button>
+          <button type="button" class="btn btn-sm" id="tmCockpitBtn" aria-pressed="false" title="Expand to 3-Column Cockpit Mode">Cockpit</button>
+          <button type="button" class="btn btn-sm" id="tmCloseBtn" aria-label="Close terminal drawer" title="Hide terminal drawer (Ctrl+`)">✕</button>
+        </div>
+      </div>
+
+      <div class="tm-launch-bar" id="tmLaunchBar">
+        <select id="tmWorkspaceSelect" class="select-field tm-select-ws" aria-label="Workspace directory"></select>
+        <select id="tmSessionModeSelect" class="select-field tm-select-sm" aria-label="Session mode">
+          <option value="new">New Session</option>
+          <option value="continue">Continue Latest</option>
+          <option value="resume">Resume UUID</option>
+        </select>
+        <input type="text" id="tmResumeIdInput" class="input-field tm-resume-input" placeholder="Conversation UUID" aria-label="Conversation UUID to resume" hidden />
+        <select id="tmModelSelect" class="select-field tm-select-md" aria-label="Model preset">
+          <option value="">Default Model</option>
+          <option value="gemini-4-neon">Gemini 4 Neon</option>
+          <option value="gemini-4-carbon">Gemini 4 Carbon</option>
+          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+          <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
+          <option value="claude-opus-5-5">Claude Opus 5.5</option>
+        </select>
+        <select id="tmExecModeSelect" class="select-field tm-select-sm" aria-label="Execution mode">
+          <option value="default">Mode: Default</option>
+          <option value="plan">Mode: Plan</option>
+          <option value="accept-edits">Mode: Accept Edits</option>
+          <option value="auto">Mode: Auto</option>
+        </select>
+        <select id="tmEffortSelect" class="select-field tm-select-sm" aria-label="Reasoning effort">
+          <option value="">Effort: Auto</option>
+          <option value="low">Effort: Low</option>
+          <option value="medium">Effort: Medium</option>
+          <option value="high">Effort: High</option>
+          <option value="xhigh">Effort: XHigh</option>
+          <option value="max">Effort: Max</option>
+        </select>
+        <div class="tm-launch-btns">
+          <button type="button" class="btn btn-primary btn-sm" id="tmStartBtn">▶ Start AGY</button>
+          <button type="button" class="btn btn-sm" id="tmReconnectBtn" hidden>Reconnect</button>
+          <button type="button" class="btn btn-sm tm-stop-btn" id="tmStopBtn" hidden>■ <span class="tm-stop-label">Stop</span></button>
+        </div>
+      </div>
+
+      <div class="tm-copilot-bar" id="tmCopilotBar" role="status" aria-live="polite" hidden></div>
+
+      <div class="tm-slash-bar" id="tmSlashBar" role="toolbar" aria-label="Quick slash commands">
+        <span class="tm-slash-label">Quick stage:</span>
+        <button type="button" class="try-chip" data-tm-slash="/compact">/compact</button>
+        <button type="button" class="try-chip" data-tm-slash="/plan">/plan</button>
+        <button type="button" class="try-chip" data-tm-slash="/grill-me">/grill-me</button>
+        <button type="button" class="try-chip" data-tm-slash="/wrapup">/wrapup</button>
+        <button type="button" class="try-chip" data-tm-slash="/usage">/usage</button>
+      </div>
+
+      <div class="tm-viewport-wrap" id="tmViewportWrap">
+        <div class="tm-xterm-host" id="tmXtermHost"></div>
+        <div class="tm-idle-overlay" id="tmIdleOverlay">
+          <div class="tm-idle-card">
+            <div class="tm-idle-title">AGY Terminal Ready (Idle Until Clicked)</div>
+            <p class="meter-caption" id="tmIdleText">Pick a workspace and click Start AGY to launch a sandboxed Antigravity CLI session.</p>
+            <div class="tm-pending-banner" id="tmPendingBanner" hidden></div>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px;">
+              <button type="button" class="btn btn-primary" id="tmIdleStartBtn">▶ Start AGY Session</button>
+            </div>
+          </div>
+        </div>
+        <div class="tm-blur-curtain" id="tmBlurCurtain" hidden>
+          <button type="button" class="btn btn-primary" id="tmUnblurBtn">Terminal Blurred — Click Unblur</button>
+        </div>
+      </div>
+
+      <div class="tm-footer" id="tmFooter">
+        <span class="tm-footer-status" id="tmFooterStatus">Idle · Zero PTY processes spawned</span>
+        <div class="tm-footer-right">
+          <span class="meter-unit">Staged prompts wait for your Enter · Ctrl+` toggles drawer</span>
+          <button type="button" class="btn btn-sm" id="tmUnmuteCopilotBtn" hidden>Unmute Co-Pilot</button>
+        </div>
+      </div>
+    </aside>
+
+    <aside class="cockpit-rail cockpit-right-rail" id="cockpitRightRail" aria-label="Cockpit Coach, Swarm, and Skills Rail" hidden></aside>
+  </div>
 
   <!-- Skill & Rule Preview Modal -->
   <div class="overlay-backdrop" id="skillModal" hidden>
@@ -115,7 +210,10 @@
         <div class="facet-heading">How to trigger in Antigravity</div>
         <div class="session-callout">
           <code id="modalTriggerText" style="border:none;background:transparent;font-size:13px;padding:0;word-break:break-all;"></code>
-          <button type="button" class="btn btn-primary btn-sm" id="modalCopyTriggerBtn">Copy Prompt</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+            <button type="button" class="btn btn-primary btn-sm tm-live-only" id="modalSendTriggerBtn">▶ Send to Terminal</button>
+            <button type="button" class="btn btn-sm" id="modalCopyTriggerBtn">Copy Prompt</button>
+          </div>
         </div>
       </div>
 
@@ -335,6 +433,8 @@
 
   <!-- Server Payload Bootstrap (CSP-safe non-executable JSON script block) -->
   <script id="agy-initial-data" type="application/json">__DATA_JSON__</script>
+  <script src="/static/vendor/xterm.js"></script>
+  <script src="/static/vendor/xterm-addon-fit.js"></script>
   <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

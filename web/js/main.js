@@ -19,6 +19,8 @@ import {
   registerBookmarkCallback,
   registerRefreshCallback,
   registerUiRenderCallback,
+  registerTerminalStageCallback,
+  registerExitCockpitCallback,
 } from "./ui.js";
 import { renderHome } from "./home.js";
 import { renderUsage } from "./usage.js";
@@ -27,6 +29,13 @@ import { renderSkills } from "./skills.js";
 import { renderRepos } from "./repos.js";
 import { renderMcp } from "./mcp.js";
 import { initActionUI } from "./actions.js";
+import {
+  tmInit,
+  tmOnDataUpdated,
+  tmNotifyStreamSafe,
+  tmStagePrompt,
+  tmExitCockpit,
+} from "./terminal.js";
 
 function syncHeaderControls() {
   document.getElementById("activeModelTop").textContent = state.data.active_model || "Unknown";
@@ -81,6 +90,7 @@ export function renderAll() {
   renderSkills(refreshCb);
   renderRepos(refreshCb);
   renderMcp();
+  tmOnDataUpdated();
 }
 
 async function refreshNow(silent = false) {
@@ -116,11 +126,14 @@ function boot() {
   registerBookmarkCallback(() => renderSkills(() => refreshNow(true)));
   registerRefreshCallback(() => refreshNow(true));
   registerUiRenderCallback(() => renderAll());
+  registerTerminalStageCallback((text) => tmStagePrompt(text));
+  registerExitCockpitCallback(() => tmExitCockpit());
   initTabs();
   initTooltips();
   initGlossaryDrawer();
   initModalEvents();
   initActionUI(() => refreshNow(true));
+  tmInit(renderAll, () => refreshNow(true));
 
   document.getElementById("refreshBtn")?.addEventListener("click", () => refreshNow(false));
 
@@ -133,6 +146,7 @@ function boot() {
   document.getElementById("streamSafeBtn")?.addEventListener("click", () => {
     setStreamSafe(!state.streamSafe);
     renderAll();
+    tmNotifyStreamSafe(state.streamSafe);
     showToast(state.streamSafe ? "Stream-Safe ON — paths & prompts masked" : "Stream-Safe OFF");
   });
 

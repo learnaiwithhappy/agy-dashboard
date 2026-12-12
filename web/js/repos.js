@@ -6,6 +6,7 @@ import {
   fmtNum,
   maskRepoName,
   maskRepoPath,
+  maskBranchName,
   renderStatusPill,
   renderInfoBtn,
   copyToClipboard,
@@ -96,7 +97,9 @@ async function rpOpenCommitModal(repoKey, refreshFn) {
   try {
     const info = await fetchWithToken(`/api/repos/inspect?repo=${encodeURIComponent(repoKey)}`);
     if (metaEl) {
-      metaEl.textContent = `${info.repo} · branch ${info.branch} · ${info.path_masked}`;
+      const dispBranch = state.streamSafe ? maskBranchName(info.branch, 0) : info.branch;
+      const dispRepo = state.streamSafe ? "workspace-repo" : info.repo;
+      metaEl.textContent = `${dispRepo} · branch ${dispBranch} · ${info.path_masked}`;
     }
     if (idBanner) {
       if (info.identity_ok) {
@@ -359,7 +362,7 @@ export function renderRepos(onRefresh = null) {
                 <div class="meter-caption mono">${esc(dispAcc)} · ${esc(dispPath)}</div>
               </td>
               <td>
-                <div class="mono" style="color:var(--accent);font-weight:600;">${esc(r.branch)}</div>
+                <div class="mono" style="color:var(--accent);font-weight:600;">${esc(maskBranchName(r.branch, idx))}</div>
                 <div style="margin-top:4px;">${idHtml}</div>
               </td>
               <td>

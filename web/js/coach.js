@@ -14,6 +14,7 @@ import {
 } from "./util.js";
 import { openSkillModalBySlug } from "./ui.js";
 import { actionsEnabled, applyCoachRuleFlow, updateTipFlow } from "./actions.js";
+import { tmStagePrompt, tmResumeSession } from "./terminal.js";
 
 const KIND_LABELS = {
   rule: "Rule (GEMINI.md)",
@@ -99,7 +100,8 @@ function renderHabitsScoreCard(hs, cards, canAct) {
                   <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
                     ${
                       linkedCard
-                        ? `<button type="button" class="btn btn-primary btn-sm" data-hs-copy="${esc(linkedCard.id)}">Copy Prompt</button>`
+                        ? `<button type="button" class="btn btn-primary btn-sm tm-live-only" data-hs-stage="${esc(linkedCard.id)}">▶ Send to Terminal</button>
+                           <button type="button" class="btn btn-sm" data-hs-copy="${esc(linkedCard.id)}">Copy Prompt</button>`
                         : ""
                     }
                     ${
@@ -177,7 +179,8 @@ function renderCoachTipCard(tipPayload) {
       <p class="meter-caption" style="margin-bottom:6px;">${esc(tip.why)}</p>
       <p class="meter-caption" style="margin-bottom:10px;"><strong>Helps by:</strong> ${esc(tip.how_it_helps)}</p>
       <div class="action-foot">
-        <button type="button" class="btn btn-primary btn-sm" data-coach-tip-try="${esc(tip.try_prompt || "")}">Try It Now</button>
+        <button type="button" class="btn btn-primary btn-sm tm-live-only" data-coach-tip-stage="${esc(tip.try_prompt || "")}">▶ Send to Terminal</button>
+        <button type="button" class="btn btn-sm" data-coach-tip-try="${esc(tip.try_prompt || "")}">Copy Prompt</button>
         <button type="button" class="btn btn-sm" data-coach-tip-op="complete" data-coach-tip-id="${esc(tip.id)}">✓ Done</button>
         <button type="button" class="btn btn-sm" data-coach-tip-op="skip" data-coach-tip-id="${esc(tip.id)}">Skip</button>
         <button type="button" class="btn btn-sm" data-coach-tip-op="mute_all">Mute</button>
@@ -217,7 +220,8 @@ function renderSessionStoryCard(s, idx, canAct) {
               <div><strong>Why /${esc(h.slug)} fits this session:</strong> ${esc(h.why || "")}</div>
               <div class="meter-caption" style="margin-top:4px;"><strong>How it helps:</strong> ${esc(h.how_it_helps || "")}</div>
               <div class="action-foot" style="margin-top:8px;">
-                <button type="button" class="btn btn-primary btn-sm" data-try-copy="${esc(h.copy_prompt || "")}">Copy Prompt</button>
+                <button type="button" class="btn btn-primary btn-sm tm-live-only" data-try-stage="${esc(h.copy_prompt || "")}">▶ Send to Terminal</button>
+                <button type="button" class="btn btn-sm" data-try-copy="${esc(h.copy_prompt || "")}">Copy Prompt</button>
                 <button type="button" class="btn btn-sm" data-coach-skill="${esc(h.slug)}">Preview Skill</button>
                 ${
                   h.card_id && canAct
@@ -254,6 +258,7 @@ function renderSessionStoryCard(s, idx, canAct) {
           }
           <span class="tag-chip tabular">Cache ${s.cache_hit_pct}%</span>
           <span class="tag-chip tabular">Whiteboard ${fmtK(s.last_turn_ctx)}</span>
+          <button type="button" class="btn btn-sm tm-live-only" data-resume-conv="${esc(s.conversation_id || s.id)}" title="Resume this conversation inside the embedded AGY terminal">▶ Resume in Terminal</button>
         </div>
       </div>
 
@@ -457,7 +462,8 @@ export function renderCoach(onStateChange, onLiveRefresh) {
               </details>
 
               <div class="action-foot">
-                <button type="button" class="btn btn-primary btn-sm" data-pb-action="copy-prompt">Copy AGY Prompt</button>
+                <button type="button" class="btn btn-primary btn-sm tm-live-only" data-pb-action="stage-prompt">▶ Send to Terminal</button>
+                <button type="button" class="btn btn-sm" data-pb-action="copy-prompt">Copy AGY Prompt</button>
                 <button type="button" class="btn btn-sm" data-pb-action="copy-md">Copy Markdown</button>
                 ${c.skill_slug ? `<button type="button" class="btn btn-sm" data-pb-skill="${esc(c.skill_slug)}">Preview Skill</button>` : ""}
                 ${
@@ -520,7 +526,10 @@ export function renderCoach(onStateChange, onLiveRefresh) {
         <div class="slash-item">
           <div class="slash-item-head">
             <span class="slash-name">${esc(cmd)}</span>
-            <button type="button" class="btn btn-sm" data-copy-slash="${esc(cmd)} ">Copy</button>
+            <div style="display:flex;gap:4px;">
+              <button type="button" class="btn btn-sm tm-live-only" data-stage-slash="${esc(cmd)} ">▶ Stage</button>
+              <button type="button" class="btn btn-sm" data-copy-slash="${esc(cmd)} ">Copy</button>
+            </div>
           </div>
           <div class="meter-caption">${esc(desc)}</div>
           <div class="mono" style="font-size:11px;color:var(--text-muted);">${esc(example)}</div>
@@ -675,6 +684,12 @@ export function renderCoach(onStateChange, onLiveRefresh) {
     renderCoach(onStateChange, onLiveRefresh);
   });
 
+  root.querySelectorAll("[data-hs-stage]").forEach((btn) => {
+    btn.onclick = () => {
+      const card = cards.find((c) => c.id === btn.dataset.hsStage);
+      if (card) tmStagePrompt(card.agy_prompt);
+    };
+  });
   root.querySelectorAll("[data-hs-copy]").forEach((btn) => {
     btn.onclick = () => {
       const card = cards.find((c) => c.id === btn.dataset.hsCopy);
@@ -692,7 +707,9 @@ export function renderCoach(onStateChange, onLiveRefresh) {
     const card = cards.find((c) => c.id === cardEl?.dataset.pbId);
     if (!card) return;
 
-    if (btn.dataset.pbAction === "copy-prompt") {
+    if (btn.dataset.pbAction === "stage-prompt") {
+      tmStagePrompt(card.agy_prompt);
+    } else if (btn.dataset.pbAction === "copy-prompt") {
       copyToClipboard(card.agy_prompt, "Copied AGY prompt — paste into Antigravity");
     } else if (btn.dataset.pbAction === "copy-md") {
       copyToClipboard(card.markdown, "Copied proposed Markdown");
@@ -737,8 +754,16 @@ export function renderCoach(onStateChange, onLiveRefresh) {
     };
   });
 
+  root.querySelectorAll("[data-try-stage]").forEach((btn) => {
+    btn.onclick = () => tmStagePrompt(btn.dataset.tryStage);
+  });
+
   root.querySelectorAll("[data-try-copy]").forEach((btn) => {
     btn.onclick = () => copyToClipboard(btn.dataset.tryCopy, "Copied skill prompt — paste into Antigravity");
+  });
+
+  root.querySelectorAll("[data-resume-conv]").forEach((btn) => {
+    btn.onclick = () => tmResumeSession(btn.dataset.resumeConv);
   });
 
   root.querySelectorAll("[data-try-apply]").forEach((btn) => {
@@ -749,12 +774,20 @@ export function renderCoach(onStateChange, onLiveRefresh) {
     btn.onclick = () => openSkillModalBySlug(btn.dataset.coachSkill);
   });
 
+  root.querySelectorAll("[data-coach-tip-stage]").forEach((btn) => {
+    btn.onclick = () => tmStagePrompt(btn.dataset.coachTipStage);
+  });
+
   root.querySelectorAll("[data-coach-tip-try]").forEach((btn) => {
     btn.onclick = () => copyToClipboard(btn.dataset.coachTipTry, "Copied prompt — paste into Antigravity");
   });
 
   root.querySelectorAll("[data-coach-tip-op]").forEach((btn) => {
     btn.onclick = () => updateTipFlow(btn.dataset.coachTipOp, btn.dataset.coachTipId || "", refreshCb);
+  });
+
+  root.querySelectorAll("[data-stage-slash]").forEach((btn) => {
+    btn.onclick = () => tmStagePrompt(btn.dataset.stageSlash);
   });
 
   root.querySelectorAll("[data-copy-slash]").forEach((btn) => {

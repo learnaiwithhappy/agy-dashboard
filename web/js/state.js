@@ -12,6 +12,11 @@ const STORAGE_KEYS = {
   coachState: "agy.coach.state",
   activeTab: "agy.v3.active_tab",
   welcomeDismissed: "agy.v3.welcome_dismissed",
+  terminalOpen: "agy.v4.terminal_open",
+  cockpitMode: "agy.v4.cockpit_mode",
+  terminalBlurred: "agy.v4.terminal_blurred",
+  terminalDrawerWidth: "agy.v4.terminal_drawer_w",
+  copilotMuted: "agy.v4.copilot_muted",
 };
 
 function readInitialPayload() {
@@ -50,6 +55,15 @@ function loadBookmarks() {
 function loadCoachState() {
   try {
     const obj = JSON.parse(localStorage.getItem(STORAGE_KEYS.coachState) || "{}");
+    return obj && typeof obj === "object" ? obj : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+function loadCopilotMuted() {
+  try {
+    const obj = JSON.parse(localStorage.getItem(STORAGE_KEYS.copilotMuted) || "{}");
     return obj && typeof obj === "object" ? obj : {};
   } catch (_e) {
     return {};
@@ -95,6 +109,13 @@ export const state = {
   reposGhStatus: null,
   reposGhLoading: false,
   expandedMcpServer: "",
+
+  // Embedded Terminal & Cockpit state (v4.2)
+  terminalOpen: localStorage.getItem(STORAGE_KEYS.terminalOpen) === "1",
+  cockpitMode: localStorage.getItem(STORAGE_KEYS.cockpitMode) === "1",
+  terminalBlurred: localStorage.getItem(STORAGE_KEYS.terminalBlurred) === "1",
+  terminalDrawerWidth: Number(localStorage.getItem(STORAGE_KEYS.terminalDrawerWidth) || 0) || null,
+  copilotMuted: loadCopilotMuted(),
 };
 
 export function setData(nextPayload) {
@@ -156,4 +177,41 @@ export function toggleCoachCardState(cardId, actionValue) {
 export function getOpenPlaybookCards() {
   const all = state.data.coach_playbook || [];
   return all.filter((c) => !c.already_covered && !state.coachHandled[c.id]);
+}
+
+export function setTerminalOpen(enabled) {
+  state.terminalOpen = Boolean(enabled);
+  localStorage.setItem(STORAGE_KEYS.terminalOpen, state.terminalOpen ? "1" : "0");
+}
+
+export function setCockpitMode(enabled) {
+  state.cockpitMode = Boolean(enabled);
+  localStorage.setItem(STORAGE_KEYS.cockpitMode, state.cockpitMode ? "1" : "0");
+}
+
+export function setTerminalBlurred(enabled) {
+  state.terminalBlurred = Boolean(enabled);
+  localStorage.setItem(STORAGE_KEYS.terminalBlurred, state.terminalBlurred ? "1" : "0");
+}
+
+export function setTerminalDrawerWidth(px) {
+  const val = Number(px);
+  if (Number.isFinite(val) && val > 0) {
+    state.terminalDrawerWidth = Math.round(val);
+    localStorage.setItem(STORAGE_KEYS.terminalDrawerWidth, String(state.terminalDrawerWidth));
+  } else {
+    state.terminalDrawerWidth = null;
+    localStorage.removeItem(STORAGE_KEYS.terminalDrawerWidth);
+  }
+}
+
+export function muteCopilotRule(ruleKey) {
+  if (!ruleKey) return;
+  state.copilotMuted = { ...(state.copilotMuted || {}), [ruleKey]: true };
+  localStorage.setItem(STORAGE_KEYS.copilotMuted, JSON.stringify(state.copilotMuted));
+}
+
+export function resetCopilotMutes() {
+  state.copilotMuted = {};
+  localStorage.removeItem(STORAGE_KEYS.copilotMuted);
 }

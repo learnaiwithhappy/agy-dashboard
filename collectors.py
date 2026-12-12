@@ -818,6 +818,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
 
             sessions.append({
                 "id": cdir.name[:8],
+                "conversation_id": cdir.name,
                 "title": title,
                 "latest_prompt": latest_prompt,
                 "active": is_active,

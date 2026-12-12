@@ -101,7 +101,11 @@ code {
   left: 16px;
 }
 
-/* Main App Frame */
+/* Main App Frame & v4 Split-Pane / Cockpit Workspace Shell */
+.workspace-shell {
+  width: 100%;
+}
+
 .app-shell {
   max-width: 1400px;
   margin: 0 auto;
@@ -111,6 +115,94 @@ code {
 @media (max-width: 720px) {
   .app-shell {
     padding: 0 var(--space-4) 48px;
+  }
+}
+
+body.is-offline-snapshot .tm-live-only,
+body.is-terminal-disabled .tm-live-only {
+  display: none !important;
+}
+
+body[data-layout="split"] .top-header,
+body[data-layout="cockpit"] .top-header {
+  margin-bottom: 0;
+}
+
+body[data-layout="split"] .workspace-shell {
+  display: flex;
+  align-items: stretch;
+  height: calc(100vh - var(--header-h));
+  overflow: hidden;
+}
+
+body[data-layout="split"] .app-shell {
+  flex: 1 1 auto;
+  min-width: 480px;
+  max-width: none;
+  margin: 0;
+  padding: var(--space-4) var(--space-5) 48px;
+  overflow-y: auto;
+  height: 100%;
+}
+
+body[data-layout="cockpit"] .workspace-shell {
+  display: grid;
+  grid-template-columns: 270px minmax(460px, 1fr) 310px;
+  gap: 0;
+  height: calc(100vh - var(--header-h));
+  overflow: hidden;
+}
+
+body[data-layout="cockpit"] .app-shell {
+  display: none !important;
+}
+
+body[data-layout="cockpit"] .terminal-pane {
+  width: 100% !important;
+  min-width: 0;
+  max-width: none;
+  border-left: none;
+}
+
+@media (max-width: 1100px) {
+  body[data-layout="cockpit"] .workspace-shell {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    overflow: visible;
+  }
+  body[data-layout="cockpit"] .cockpit-rail {
+    height: auto;
+    max-height: none;
+    border: none;
+    border-bottom: 1px solid var(--border);
+  }
+  body[data-layout="cockpit"] .terminal-pane {
+    min-height: 560px;
+  }
+}
+
+@media (max-width: 1023px) {
+  body[data-layout="split"] .workspace-shell {
+    flex-direction: column;
+    height: auto;
+    overflow: visible;
+  }
+  body[data-layout="split"] .app-shell {
+    min-width: 0;
+    height: auto;
+    overflow: visible;
+  }
+  body[data-layout="split"] .terminal-resizer {
+    display: none !important;
+  }
+  body[data-layout="split"] .terminal-pane {
+    width: 100% !important;
+    min-width: 0;
+    max-width: none;
+    height: 460px;
+    border-left: none;
+    border-top: 1px solid var(--border);
   }
 }
 

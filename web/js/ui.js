@@ -123,6 +123,8 @@ let lastFocusedBeforeOverlay = null;
 let onBookmarkChangedCallback = null;
 let onSkillActionRefreshCallback = null;
 let onUiRenderAllCallback = null;
+let onTerminalStageCallback = null;
+let onExitCockpitCallback = null;
 
 export function registerBookmarkCallback(fn) {
   onBookmarkChangedCallback = fn;
@@ -134,6 +136,14 @@ export function registerRefreshCallback(fn) {
 
 export function registerUiRenderCallback(fn) {
   onUiRenderAllCallback = fn;
+}
+
+export function registerTerminalStageCallback(fn) {
+  onTerminalStageCallback = fn;
+}
+
+export function registerExitCockpitCallback(fn) {
+  onExitCockpitCallback = fn;
 }
 
 export function syncProTabsVisibility() {
@@ -169,6 +179,9 @@ export function initTabs() {
   tabList.addEventListener("click", (e) => {
     const btn = e.target.closest("[role='tab']");
     if (!btn || btn.hidden) return;
+    if (state.cockpitMode && onExitCockpitCallback) {
+      onExitCockpitCallback();
+    }
     activateTab(btn.dataset.tab, false);
   });
 
@@ -391,6 +404,13 @@ export function openSkillModal(skill, onRefresh = null) {
   document.getElementById("modalTriggerText").textContent = `${triggerPrompt}<your task>`;
   document.getElementById("modalCopyTriggerBtn").onclick = () =>
     copyToClipboard(triggerPrompt, `Copied prompt for ${skill.id}`);
+  const sendTriggerBtn = document.getElementById("modalSendTriggerBtn");
+  if (sendTriggerBtn) {
+    sendTriggerBtn.onclick = () => {
+      modal.hidden = true;
+      if (onTerminalStageCallback) onTerminalStageCallback(triggerPrompt);
+    };
+  }
 
   const hSec = document.getElementById("modalHeadingsSection");
   const hList = document.getElementById("modalHeadingsList");

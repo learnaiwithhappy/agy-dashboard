@@ -57,6 +57,7 @@ SNAPSHOT_JS_ORDER = [
     "js/util.js",
     "js/ui.js",
     "js/actions.js",
+    "js/terminal.js",
     "js/home.js",
     "js/usage.js",
     "js/coach.js",
@@ -102,6 +103,18 @@ def render_page(payload: dict[str, Any], inline: bool = False, token: str = "") 
 
     if not inline:
         return html
+
+    # Strip live-only vendored terminal assets so offline snapshots stay zero-dep and clean
+    html = re.sub(
+        r'\s*<link\s+rel="stylesheet"\s+href="/static/vendor/[^"]+"\s*/?>',
+        "",
+        html,
+    )
+    html = re.sub(
+        r'\s*<script\b[^>]*\bsrc="/static/vendor/[^"]+"[^>]*>\s*</script>',
+        "",
+        html,
+    )
 
     # Inline <link rel="stylesheet" href="/static/..."> for single-file offline snapshot
     def _replace_css(match: re.Match[str]) -> str:

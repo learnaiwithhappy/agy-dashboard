@@ -46,6 +46,13 @@ export function maskRepoPath(repo, index) {
   return `~/repos/workspace-repo-${index + 1}`;
 }
 
+export function maskBranchName(branch, index = 0) {
+  const b = branch || "";
+  if (!state.streamSafe) return b;
+  if (!b || b === "main" || b === "master" || b === "HEAD") return b;
+  return `feature/branch-${index + 1}`;
+}
+
 export function maskPath(fullPath, maskedPath) {
   if (state.streamSafe) {
     return (maskedPath || fullPath || "").replace(/~\/[^/]+\/[^/]+/, "~/workspace/project");

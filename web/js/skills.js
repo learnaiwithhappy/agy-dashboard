@@ -17,6 +17,7 @@ import {
   postAction,
   previewAndApplyAction,
 } from "./actions.js";
+import { tmStagePrompt } from "./terminal.js";
 
 const SK_PAGE_STEP = 48;
 let skAudioFetchedOnce = false;
@@ -175,8 +176,11 @@ function skRenderRecommendedSection(recs) {
         <div class="rec-why-line">✓ ${esc(r.why_it_fits)}</div>
         <p class="skill-desc">${esc(r.desc)}</p>
         <div class="skill-card-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-copy-skill="${esc(r.id)}">Copy Prompt</button>
-          <button type="button" class="btn btn-sm" data-open-skill="${esc(r.id)}">Preview SKILL.md</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-sm tm-live-only" data-stage-skill="${esc(r.id)}">▶ Send to Terminal</button>
+            <button type="button" class="btn btn-sm" data-copy-skill="${esc(r.id)}">Copy Prompt</button>
+            <button type="button" class="btn btn-sm" data-open-skill="${esc(r.id)}">Preview SKILL.md</button>
+          </div>
         </div>
       </article>
     `
@@ -470,7 +474,8 @@ export function renderSkills(onRefresh = null) {
               </div>
               <div class="skill-card-actions">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-primary btn-sm" data-copy-skill="${esc(s.id)}">Copy Prompt</button>
+                  <button type="button" class="btn btn-primary btn-sm tm-live-only" data-stage-skill="${esc(s.id)}">▶ Stage</button>
+                  <button type="button" class="btn btn-sm" data-copy-skill="${esc(s.id)}">Copy Prompt</button>
                   <button type="button" class="btn btn-sm" data-open-skill="${esc(s.id)}">Preview</button>
                 </div>
                 ${toggleBtnHtml}
@@ -600,7 +605,13 @@ export function renderSkills(onRefresh = null) {
     </div>
   `;
 
-  // Recommended section actions (Copy / Preview)
+  // Recommended section actions (Stage / Copy / Preview)
+  root.querySelectorAll(".rec-skills-grid [data-stage-skill]").forEach((btn) => {
+    btn.onclick = () => {
+      const slug = btn.dataset.stageSkill;
+      tmStagePrompt(`Use the ${slug} skill to help me with `);
+    };
+  });
   root.querySelectorAll(".rec-skills-grid [data-copy-skill]").forEach((btn) => {
     btn.onclick = () => {
       const slug = btn.dataset.copySkill;
@@ -757,6 +768,12 @@ export function renderSkills(onRefresh = null) {
     if (starBtn) {
       toggleBookmark(starBtn.dataset.starId);
       renderSkills(skLastRefreshCb);
+      return;
+    }
+    const stageBtn = e.target.closest("[data-stage-skill]");
+    if (stageBtn) {
+      const slug = stageBtn.dataset.stageSkill;
+      tmStagePrompt(`Use the ${slug} skill to help me with `);
       return;
     }
     const copyBtn = e.target.closest("[data-copy-skill]");

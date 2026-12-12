@@ -15,6 +15,7 @@ import {
 } from "./util.js";
 import { activateTab, openSkillModalBySlug } from "./ui.js";
 import { actionsEnabled, applyCoachRuleFlow, openCalibrateModal, updateTipFlow } from "./actions.js";
+import { tmStagePrompt } from "./terminal.js";
 
 function buildHeadline(w5, ctx, openCards) {
   if (ctx && ctx.state !== "compacted_pending" && ctx.status === "critical") {
@@ -132,9 +133,12 @@ function renderWhiteboardCard(ctx) {
         <div class="meter-caption">${esc(ctx.advice)}</div>
         ${compactionNote}
       </div>
-      <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="meter-unit mono">Session ${esc(ctx.session_id)}</span>
-        <button type="button" class="btn btn-sm" data-copy-cmd="/compact">Copy /compact</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm tm-live-only" data-stage-cmd="/compact">▶ Stage /compact</button>
+          <button type="button" class="btn btn-sm" data-copy-cmd="/compact">Copy /compact</button>
+        </div>
       </div>
     </div>
   `;
@@ -218,7 +222,8 @@ function renderHomeTipCard(tipPayload) {
       <p class="action-why" style="margin-bottom:4px;">${esc(tip.why)}</p>
       <p class="meter-caption" style="margin-bottom:10px;"><strong>How it helps:</strong> ${esc(tip.how_it_helps)}</p>
       <div class="action-foot">
-        <button type="button" class="btn btn-primary btn-sm" data-tip-try="${esc(tip.try_prompt || "")}">Try It Now</button>
+        <button type="button" class="btn btn-primary btn-sm tm-live-only" data-tip-stage="${esc(tip.try_prompt || "")}">▶ Send to Terminal</button>
+        <button type="button" class="btn btn-sm" data-tip-try="${esc(tip.try_prompt || "")}">Copy Prompt</button>
         ${tip.skill_slug ? `<button type="button" class="btn btn-sm" data-home-skill="${esc(tip.skill_slug)}">Preview Skill</button>` : ""}
         <button type="button" class="btn btn-sm" data-tip-op="complete" data-tip-id="${esc(tip.id)}">✓ Complete</button>
         <button type="button" class="btn btn-sm" data-tip-op="skip" data-tip-id="${esc(tip.id)}">Skip</button>
@@ -252,6 +257,7 @@ function hmRenderWelcomeCard(canAct) {
           <div class="action-title">2. Meet Whiteboard &amp; /compact</div>
           <p class="action-why">Context is your chat whiteboard. Past 70% (~105K tok), run <code>/compact</code> to shrink token burn by 60–75%.</p>
           <div class="action-foot">
+            <button type="button" class="btn btn-primary btn-sm tm-live-only" data-stage-cmd="/compact">▶ Stage /compact</button>
             <button type="button" class="btn btn-sm" data-copy-cmd="/compact">Copy /compact</button>
           </div>
         </div>
@@ -313,7 +319,8 @@ export function renderHome(onStateChange, onLiveRefresh) {
             </div>
             <p class="action-why">${esc(c.why)}</p>
             <div class="action-foot">
-              <button type="button" class="btn btn-primary btn-sm" data-home-copy="${esc(c.id)}">Copy AGY Prompt</button>
+              <button type="button" class="btn btn-primary btn-sm tm-live-only" data-home-stage="${esc(c.id)}">▶ Send to Terminal</button>
+              <button type="button" class="btn btn-sm" data-home-copy="${esc(c.id)}">Copy AGY Prompt</button>
               ${c.skill_slug ? `<button type="button" class="btn btn-sm" data-home-skill="${esc(c.skill_slug)}">Preview Skill</button>` : ""}
               ${renderApplyBtn(c)}
               <button type="button" class="btn btn-sm" data-home-done="${esc(c.id)}">✓ Done</button>
@@ -479,8 +486,17 @@ export function renderHome(onStateChange, onLiveRefresh) {
   root.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
     btn.onclick = () => copyToClipboard(btn.dataset.copyCmd, `Copied ${btn.dataset.copyCmd}`);
   });
+  root.querySelectorAll("[data-stage-cmd]").forEach((btn) => {
+    btn.onclick = () => tmStagePrompt(btn.dataset.stageCmd);
+  });
   root.querySelectorAll("[data-home-skill]").forEach((btn) => {
     btn.onclick = () => openSkillModalBySlug(btn.dataset.homeSkill);
+  });
+  root.querySelectorAll("[data-home-stage]").forEach((btn) => {
+    btn.onclick = () => {
+      const card = (state.data.coach_playbook || []).find((c) => c.id === btn.dataset.homeStage);
+      if (card) tmStagePrompt(card.agy_prompt);
+    };
   });
   root.querySelectorAll("[data-home-copy]").forEach((btn) => {
     btn.onclick = () => {
@@ -501,6 +517,9 @@ export function renderHome(onStateChange, onLiveRefresh) {
       showToast("Marked action as done ✓");
       if (onStateChange) onStateChange();
     };
+  });
+  root.querySelectorAll("[data-tip-stage]").forEach((btn) => {
+    btn.onclick = () => tmStagePrompt(btn.dataset.tipStage);
   });
   root.querySelectorAll("[data-tip-try]").forEach((btn) => {
     btn.onclick = () => copyToClipboard(btn.dataset.tipTry, "Copied prompt — paste into Antigravity");

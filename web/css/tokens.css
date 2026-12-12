@@ -48,6 +48,12 @@
   --backdrop: rgba(4, 7, 12, 0.72);
   --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.55);
 
+  /* Embedded Terminal Surface (DESIGN.md Section 6) */
+  --term-bg: #090D13;
+  --term-border: #293241;
+  --term-fg: #E6EDF3;
+  --header-h: 102px;
+
   /* Radii */
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -106,4 +112,9 @@
 
   --backdrop: rgba(15, 23, 42, 0.50);
   --shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.14);
+
+  /* High-contrast dark terminal stays crisp inside Light theme */
+  --term-bg: #0F172A;
+  --term-border: #1E293B;
+  --term-fg: #F8FAFC;
 }

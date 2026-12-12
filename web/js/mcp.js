@@ -9,6 +9,7 @@ import {
   copyToClipboard,
 } from "./util.js";
 import { openSkillModalBySlug } from "./ui.js";
+import { tmStagePrompt } from "./terminal.js";
 
 function mpRenderToolDrawer(server) {
   if (state.expandedMcpServer !== server.name) return "";
@@ -31,7 +32,10 @@ function mpRenderToolDrawer(server) {
             <div class="meter-caption">${esc(t.description || paramsTxt)}</div>
             ${t.description && (t.params || []).length ? `<div class="meter-unit mono">${esc(paramsTxt)}</div>` : ""}
           </div>
-          <button type="button" class="btn btn-sm" data-mcp-copy="${esc(prompt)}">Copy</button>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" class="btn btn-primary btn-sm tm-live-only" data-mcp-stage="${esc(prompt)}">▶ Stage</button>
+            <button type="button" class="btn btn-sm" data-mcp-copy="${esc(prompt)}">Copy</button>
+          </div>
         </div>
       `;
     })
@@ -78,7 +82,8 @@ export function renderMcp() {
                 Last 7d: <strong>${fmtNum(c7)} calls</strong> · Last 30d: <strong>${fmtNum(c30)} calls</strong>${m.last_used ? ` · Last used: ${esc(m.last_used)}` : ""}
               </div>
               <div class="action-foot">
-                <button type="button" class="btn btn-primary btn-sm" data-mcp-copy="${esc(m.starter_prompt || `Use the ${m.name} MCP server`)}">Copy Starter Prompt</button>
+                <button type="button" class="btn btn-primary btn-sm tm-live-only" data-mcp-stage="${esc(m.starter_prompt || `Use the ${m.name} MCP server`)}">▶ Send to Terminal</button>
+                <button type="button" class="btn btn-sm" data-mcp-copy="${esc(m.starter_prompt || `Use the ${m.name} MCP server`)}">Copy Starter Prompt</button>
                 <button type="button" class="btn btn-sm" data-mcp-toggle="${esc(m.name)}" aria-expanded="${isOpen ? "true" : "false"}">
                   ${isOpen ? "Hide Tools" : `Inspect Tools (${fmtNum(m.tools_count || 0)})`}
                 </button>
@@ -110,7 +115,8 @@ export function renderMcp() {
               <div class="meter-caption">${p.has_rules ? "Includes plugin rules · " : ""}Installed in <code>~/.gemini/config/plugins</code>${p.last_used ? ` · Last used: ${esc(p.last_used)}` : ""}</div>
               ${chips ? `<div class="try-row">${chips}</div>` : ""}
               <div class="action-foot">
-                <button type="button" class="btn btn-primary btn-sm" data-mcp-copy="${esc(p.starter_prompt || `Use the ${p.name} plugin`)}">Copy Starter Prompt</button>
+                <button type="button" class="btn btn-primary btn-sm tm-live-only" data-mcp-stage="${esc(p.starter_prompt || `Use the ${p.name} plugin`)}">▶ Send to Terminal</button>
+                <button type="button" class="btn btn-sm" data-mcp-copy="${esc(p.starter_prompt || `Use the ${p.name} plugin`)}">Copy Starter Prompt</button>
               </div>
             </div>
           `;
@@ -155,6 +161,9 @@ export function renderMcp() {
       state.expandedMcpServer = state.expandedMcpServer === nm ? "" : nm;
       renderMcp();
     };
+  });
+  root.querySelectorAll("[data-mcp-stage]").forEach((btn) => {
+    btn.onclick = () => tmStagePrompt(btn.dataset.mcpStage);
   });
   root.querySelectorAll("[data-mcp-copy]").forEach((btn) => {
     btn.onclick = () => copyToClipboard(btn.dataset.mcpCopy, "Copied starter prompt — paste into Antigravity");
