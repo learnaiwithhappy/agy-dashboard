@@ -45,7 +45,7 @@ CSP_HEADER = (
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; "
     "media-src 'self'; "
-    "connect-src 'self'; "
+    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
     "object-src 'none'; "
     "base-uri 'self'; "
     "frame-ancestors 'none'"
@@ -67,6 +67,8 @@ SNAPSHOT_JS_ORDER = [
 ]
 
 MAX_ACTION_BODY_BYTES = 16384
+LOOPBACK_CLIENT_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+TERMINAL_POST_PATHS = ("/api/terminal/session", "/api/terminal/ticket", "/api/terminal/close")
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -74,6 +76,8 @@ if str(ROOT) not in sys.path:
 import actions  # noqa: E402
 import audio_briefing  # noqa: E402
 import collectors  # noqa: E402
+import pty_bridge  # noqa: E402
+import ws_stdlib  # noqa: E402
 
 
 def _bundle_inline_js() -> str:
@@ -245,6 +249,27 @@ def _build_default_engine() -> tuple[
     return engine, audio_mgr, gh_cache, lambda: get_cached_payload(False).get("git_repos", []), set_cached_payload
 
 
+def _default_terminal_roots(repos_fn: Callable[[], list[dict[str, Any]]]) -> Callable[[], list[Path]]:
+    """Allowed terminal workspaces: discovered repos plus user-configured scan folders."""
+
+    def provider() -> list[Path]:
+        roots: list[Path] = []
+        try:
+            for r in repos_fn() or []:
+                p = str(r.get("path") or "")
+                if p:
+                    roots.append(Path(p))
+        except Exception:
+            pass
+        try:
+            roots.extend(collectors.load_repos_config().get("extra_roots") or [])
+        except Exception:
+            pass
+        return roots
+
+    return provider
+
+
 def make_handler(
     port: int = 8765,
     token: str | None = None,
@@ -252,6 +277,8 @@ def make_handler(
     audio_manager: audio_briefing.AudioBriefingManager | None = None,
     gh_checker: actions.GhStatusCache | None = None,
     repos_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    terminal_enabled: bool = True,
+    terminal_manager: pty_bridge.TerminalSessionManager | None = None,
 ):
     allowed_port = int(port)
     expected_token = secrets.token_urlsafe(32) if token is None else token
@@ -273,7 +300,13 @@ def make_handler(
         repos_fn = repos_provider or (lambda: [])
         update_payload_cache = lambda _pl: None  # noqa: E731
 
+    term_mgr = terminal_manager or pty_bridge.TerminalSessionManager(
+        allowed_roots_provider=_default_terminal_roots(repos_fn),
+    )
+
     class DashboardHandler(BaseHTTPRequestHandler):
+        terminal_manager = term_mgr
+
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
@@ -308,6 +341,91 @@ def make_handler(
                 return False
             return True
 
+        def _handle_terminal_ws(self, qparams: dict[str, list[str]]) -> None:
+            """Loopback-only WebSocket bridge between the page and one PTY session (8-step gate)."""
+            client_ip = str(self.client_address[0] if self.client_address else "")
+            if client_ip not in LOOPBACK_CLIENT_IPS:
+                self._send_err(403, "not_loopback", "Terminal connections are only accepted from this machine.")
+                return
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin not in allowed_origins:
+                self._send_err(403, "bad_origin", "Invalid or missing Origin header.")
+                return
+            try:
+                ws_key = ws_stdlib.validate_handshake(self.headers)
+            except ws_stdlib.WsHandshakeError as exc:
+                self._send_err(exc.status, exc.code, exc.message)
+                return
+            session_id = str((qparams.get("session") or [""])[0])
+            ticket = str((qparams.get("ticket") or [""])[0])
+            stream_safe = str((qparams.get("ss") or ["0"])[0]) == "1"
+            try:
+                session = term_mgr.redeem_ticket(session_id, ticket)
+            except pty_bridge.TerminalError as exc:
+                self._send_err(exc.status, exc.code, exc.message)
+                return
+
+            self.close_connection = True
+            # Browsers reject a WebSocket upgrade answered with HTTP/1.0 (the stdlib default).
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", ws_stdlib.compute_accept(ws_key))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            conn = ws_stdlib.WsConnection(self.rfile, self.wfile)
+            streamer = pty_bridge.TerminalStreamer(
+                lambda text: conn.send_json({"type": "output", "data": text}),
+                stream_safe=stream_safe,
+            )
+
+            def on_exit(code: int | None) -> None:
+                streamer.flush()
+                conn.send_json({"type": "exit", "code": code})
+                conn.send_close(ws_stdlib.CLOSE_NORMAL, "agy exited")
+
+            try:
+                session.attach(streamer.on_output, on_exit)
+            except pty_bridge.TerminalError as exc:
+                conn.send_json({"type": "error", "code": exc.code, "message": exc.message})
+                conn.send_close(ws_stdlib.CLOSE_NORMAL, exc.code)
+                return
+
+            conn.send_json({"type": "meta", "session": session.describe(term_mgr.home), "stream_safe": stream_safe})
+            try:
+                while True:
+                    msg = conn.recv_message()
+                    if msg is None:
+                        break
+                    opcode, payload = msg
+                    if opcode != ws_stdlib.OP_TEXT:
+                        continue
+                    try:
+                        data = json.loads(payload.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    mtype = data.get("type")
+                    try:
+                        if mtype == "input" and isinstance(data.get("data"), str):
+                            session.write_input(data["data"])
+                        elif mtype == "resize":
+                            session.resize(data.get("cols"), data.get("rows"))
+                        elif mtype == "stream_safe":
+                            streamer.set_stream_safe(bool(data.get("enabled")))
+                        elif mtype == "ping":
+                            conn.send_json({"type": "pong"})
+                    except pty_bridge.TerminalError as exc:
+                        conn.send_json({"type": "error", "code": exc.code, "message": exc.message})
+                    except OSError:
+                        conn.send_json({"type": "error", "code": "write_failed", "message": "Terminal is no longer accepting input."})
+            finally:
+                session.detach()
+                streamer.close()
+
         def do_OPTIONS(self) -> None:
             if not self._check_host():
                 return
@@ -317,6 +435,31 @@ def make_handler(
             if not self._check_host():
                 return
             path = self.path.split("?", 1)[0]
+
+            if path.startswith("/api/terminal/"):
+                if not terminal_enabled:
+                    self._send_err(403, "terminal_disabled", "Embedded terminal is disabled (--no-terminal).")
+                    return
+                qs_raw = self.path.split("?", 1)[1] if "?" in self.path else ""
+                if path == "/api/terminal/ws":
+                    self._handle_terminal_ws(urllib.parse.parse_qs(qs_raw))
+                    return
+                if path == "/api/terminal/status":
+                    if not self._check_token():
+                        return
+                    self._send_json(200, {
+                        "enabled": True,
+                        "platform_supported": pty_bridge.platform_supported(),
+                        "agy_available": term_mgr.agy_available(),
+                        "max_sessions": term_mgr.max_sessions,
+                        "sessions": term_mgr.list_sessions(),
+                    })
+                    return
+                if path in TERMINAL_POST_PATHS:
+                    self._send_err(405, "method_not_allowed", "Use POST for terminal session endpoints.")
+                    return
+                self._send_err(404, "not_found", "Unknown terminal endpoint.")
+                return
 
             if path == "/api/action/history":
                 if not self._check_token():
@@ -397,6 +540,9 @@ def make_handler(
                 return
 
             path = self.path.split("?", 1)[0]
+            if path.startswith("/api/terminal/") and not terminal_enabled:
+                self._send_err(403, "terminal_disabled", "Embedded terminal is disabled (--no-terminal).")
+                return
             if path not in (
                 "/api/action/preview",
                 "/api/action/apply",
@@ -404,6 +550,7 @@ def make_handler(
                 "/api/action/tip",
                 "/api/audio/generate",
                 "/api/repos/gh_status",
+                *TERMINAL_POST_PATHS,
             ):
                 self._send_err(404, "not_found", "Unknown POST endpoint.")
                 return
@@ -441,6 +588,21 @@ def make_handler(
                 return
             if not isinstance(body, dict):
                 self._send_err(400, "bad_json", "Request JSON must be an object.")
+                return
+
+            try:
+                if path == "/api/terminal/session":
+                    res = term_mgr.create_session(body)
+                    self._send_json(201, res)
+                    return
+                if path == "/api/terminal/ticket":
+                    self._send_json(200, term_mgr.issue_ticket(body.get("session_id")))
+                    return
+                if path == "/api/terminal/close":
+                    self._send_json(200, term_mgr.close_session(body.get("session_id")))
+                    return
+            except pty_bridge.TerminalError as exc:
+                self._send_err(exc.status, exc.code, exc.message)
                 return
 
             try:
@@ -496,6 +658,11 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8765, help="Local port (default: 8765)")
     parser.add_argument("--open", action="store_true", help="Open dashboard in your default browser")
     parser.add_argument("--snapshot", action="store_true", help="Generate offline single-file HTML snapshot")
+    parser.add_argument(
+        "--no-terminal",
+        action="store_true",
+        help="Disable the embedded AGY terminal (all /api/terminal/* routes return 403)",
+    )
     args = parser.parse_args()
 
     if args.snapshot or not args.serve:
@@ -508,15 +675,19 @@ def main() -> int:
     if args.serve:
         launch_token = secrets.token_urlsafe(32)
         url = f"http://127.0.0.1:{args.port}/"
-        print(f"AGY Dashboard v3 live at {url} (Press Ctrl+C to stop)")
+        term_note = "terminal disabled" if args.no_terminal else "embedded terminal available"
+        print(f"AGY Dashboard live at {url} ({term_note}; press Ctrl+C to stop)")
         if args.open:
             webbrowser.open(url)
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(port=args.port, token=launch_token))
+        handler_cls = make_handler(port=args.port, token=launch_token, terminal_enabled=not args.no_terminal)
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_cls)
+        server.daemon_threads = True
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            handler_cls.terminal_manager.shutdown_all()
             server.server_close()
 
     return 0
