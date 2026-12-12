@@ -30,7 +30,19 @@ GEMINI_MD_PATH = GEMINI_DIR / "config" / "GEMINI.md"  # read-only, never returne
 AGY_STATE_DIR = HOME / ".agy-dashboard"
 DASHBOARD_QUOTA_PATH = AGY_STATE_DIR / "quota_config.json"
 _ORIG_DASHBOARD_QUOTA_PATH = DASHBOARD_QUOTA_PATH
+TIPS_STATE_PATH = AGY_STATE_DIR / "tips_state.json"
+_ORIG_TIPS_STATE_PATH = TIPS_STATE_PATH
 COACH_LOOKBACK_DAYS = 14
+
+SHELL_FILE_WRITE_RE = re.compile(
+    r"\b(Add-Content|Set-Content|Out-File|tee\s+-a)\b|>>\s*['\"]?[\w./\\-]+",
+    re.I,
+)
+TOOL_ERROR_RE = re.compile(
+    r"Command exited with code [1-9]|PermissionError|FileNotFoundError|Traceback \(most recent|"
+    r"Target not found|Error:|failed with status|Access is denied|EPERM|is not recognized as",
+    re.I,
+)
 
 TIER_WEIGHTS = {
     "Argon (Pro)": 1.00,
@@ -329,11 +341,13 @@ def collect_transcript_telemetry() -> dict[str, Any]:
     cutoff_5h = now_utc - datetime.timedelta(hours=5)
     cutoff_24h = now_utc - datetime.timedelta(hours=24)
     cutoff_7d = now_utc - datetime.timedelta(days=7)
+    cutoff_14d = now_utc - datetime.timedelta(days=14)
     cutoff_30d = now_utc - datetime.timedelta(days=30)
     cutoff_coach = now_utc - datetime.timedelta(days=COACH_LOOKBACK_DAYS)
 
     today_local = datetime.datetime.now().astimezone().date()
     daily_7d: dict[str, dict[str, Any]] = {}
+    daily_tools_7d: dict[str, dict[str, Any]] = {}
     for offset in range(6, -1, -1):
         d = today_local - datetime.timedelta(days=offset)
         daily_7d[d.isoformat()] = {
@@ -342,6 +356,11 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             "turns": 0,
             "tokens": 0,
             "credits": 0.0,
+        }
+        daily_tools_7d[d.isoformat()] = {
+            "date": d.isoformat(),
+            "label": d.strftime("%a %m/%d"),
+            "calls": 0,
         }
 
     windows = {
@@ -356,6 +375,15 @@ def collect_transcript_telemetry() -> dict[str, Any]:
 
     model_breakdown: dict[str, dict[str, Any]] = {}
     tool_counts_7d: Counter[str] = Counter()
+    tool_counts_prev_7d: Counter[str] = Counter()
+    tool_failures_7d: Counter[str] = Counter()
+    tool_err_sigs_7d: dict[str, Counter[str]] = {}
+    tool_tokens_7d: Counter[str] = Counter()
+    wasted_events_7d: list[dict[str, Any]] = []
+    shell_file_writes_7d = 0
+    full_file_reads_7d = 0
+    used_slash_cmds: set[str] = set()
+    swarm_runs: list[dict[str, Any]] = []
     skill_usage: dict[str, dict[str, Any]] = {}
     sessions: list[dict[str, Any]] = []
     loop_alerts: list[dict[str, Any]] = []
@@ -401,6 +429,15 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             consec_tool = 0
             max_consec_tool = ("", 0)
             had_7d = False
+            had_prev_7d = False
+            # v3.2 per-session tool tracking & swarm/subagent traces
+            last_tools_called: list[str] = []
+            seen_reads: set[tuple[str, Any, Any]] = set()
+            last_cmd_str = ""
+            s_swarm_calls: list[dict[str, Any]] = []
+            s_send_msg_count = 0
+            s_consec_send_msg = 0
+            s_max_consec_send_msg = 0
             # Coach Playbook signals
             corrections: list[dict[str, str]] = []
             error_sigs: Counter[str] = Counter()
@@ -443,6 +480,9 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                             if is_human_req:
                                 human_prompts += 1
                             req = extract_user_request(raw_content)
+                            if req.startswith("/"):
+                                cmd_tok = req.split()[0].lower()
+                                used_slash_cmds.add(cmd_tok)
                             if req.startswith("/compact"):
                                 compacted = True
                             elif req:
@@ -456,8 +496,19 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                             continue
 
                         if stype == "GENERIC":
-                            for sig in coach.error_signatures(str(obj.get("content", "") or "")):
+                            g_content = str(obj.get("content", "") or "")
+                            sigs = coach.error_signatures(g_content)
+                            for sig in sigs:
                                 error_sigs[sig] += 1
+                            if dt and dt >= cutoff_7d:
+                                is_err = bool(sigs) or bool(TOOL_ERROR_RE.search(g_content[:3000]))
+                                if is_err:
+                                    attr_tool = last_tools_called[0] if last_tools_called else "run_command"
+                                    tool_failures_7d[attr_tool] += 1
+                                    if sigs:
+                                        bucket = tool_err_sigs_7d.setdefault(attr_tool, Counter())
+                                        for sig in sigs:
+                                            bucket[sig] += 1
                             continue
 
                         if stype != "PLANNER_RESPONSE":
@@ -520,17 +571,58 @@ def collect_transcript_telemetry() -> dict[str, Any]:
 
                         tcalls = obj.get("tool_calls") or []
                         s_tools += len(tcalls)
+                        per_tool_tok = int(eff_tok / len(tcalls)) if tcalls else 0
+                        last_tools_called = []
+                        in_cur_7d = bool(dt and dt >= cutoff_7d)
+                        in_prev_7d = bool(dt and cutoff_14d <= dt < cutoff_7d)
+                        if in_prev_7d:
+                            had_prev_7d = True
                         for tc in tcalls:
                             fn = str(tc.get("name") or tc.get("function", {}).get("name") or "unknown")
-                            if dt and dt >= cutoff_7d:
+                            last_tools_called.append(fn)
+                            raw_args = tc.get("args") or tc.get("arguments") or {}
+                            if isinstance(raw_args, str):
+                                try:
+                                    args_dict = json.loads(raw_args) if raw_args.strip().startswith("{") else {}
+                                except Exception:
+                                    args_dict = {}
+                            elif isinstance(raw_args, dict):
+                                args_dict = raw_args
+                            else:
+                                args_dict = {}
+
+                            if in_cur_7d:
                                 tool_counts_7d[fn] += 1
+                                tool_tokens_7d[fn] += per_tool_tok
+                                lkey_t = dt.astimezone().date().isoformat()
+                                if lkey_t in daily_tools_7d:
+                                    daily_tools_7d[lkey_t]["calls"] += 1
+                            elif in_prev_7d:
+                                tool_counts_prev_7d[fn] += 1
                             s_tool_names[fn] += 1
+
                             if fn == "run_command":
-                                cargs = tc.get("args") or tc.get("arguments") or {}
-                                if isinstance(cargs, str):
-                                    cmd_text.append(cargs[:300])
-                                elif isinstance(cargs, dict):
-                                    cmd_text.append(str(cargs.get("CommandLine", ""))[:300])
+                                cmd_s = str(args_dict.get("CommandLine", "") if args_dict else (raw_args if isinstance(raw_args, str) else ""))
+                                cmd_text.append(cmd_s[:300])
+                                norm_cmd = re.sub(r"\s+", " ", cmd_s).strip()
+                                if in_cur_7d:
+                                    if SHELL_FILE_WRITE_RE.search(cmd_s):
+                                        shell_file_writes_7d += 1
+                                    if norm_cmd and norm_cmd == last_cmd_str:
+                                        wasted_events_7d.append({
+                                            "tool": "run_command",
+                                            "kind": "repeated_command",
+                                            "session_id": cdir.name[:8],
+                                            "detail": mask_home(norm_cmd)[:100],
+                                        })
+                                last_cmd_str = norm_cmd
+                            else:
+                                last_cmd_str = ""
+
+                            if fn in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content"):
+                                wpath = str(args_dict.get("Path") or args_dict.get("TargetFile") or "").lower()
+                                if wpath:
+                                    seen_reads = {k for k in seen_reads if k[0] != wpath}
 
                             # Loop detector
                             if fn == prev_tool:
@@ -541,9 +633,42 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                             if consec_tool > max_consec_tool[1]:
                                 max_consec_tool = (fn, consec_tool)
 
-                            # Detect SKILL.md reads for Skill Usage Analytics
+                            # Swarm / Subagent trace tracking
+                            if fn == "send_message":
+                                s_send_msg_count += 1
+                                s_consec_send_msg += 1
+                                s_max_consec_send_msg = max(s_max_consec_send_msg, s_consec_send_msg)
+                            else:
+                                s_consec_send_msg = 0
+                            if fn in ("invoke_subagent", "swarm", "run_workflow"):
+                                s_swarm_calls.append({
+                                    "tool": fn,
+                                    "role": str(args_dict.get("Role") or args_dict.get("name") or args_dict.get("Description") or fn)[:60],
+                                    "type_name": str(args_dict.get("TypeName") or args_dict.get("action") or fn)[:32],
+                                    "model": str(args_dict.get("Model") or args_dict.get("model") or "inherit")[:32],
+                                    "at": dt.astimezone().strftime("%Y-%m-%d %H:%M") if dt else "",
+                                    "in_7d": in_cur_7d,
+                                })
+
+                            # Detect SKILL.md reads & wasted repeated reads
                             if fn == "read_file":
-                                args_str = json.dumps(tc.get("args") or tc.get("arguments") or "")
+                                rpath = str(args_dict.get("Path") or "").lower()
+                                sline = args_dict.get("StartLine")
+                                eline = args_dict.get("EndLine")
+                                if in_cur_7d:
+                                    if sline is None and eline is None:
+                                        full_file_reads_7d += 1
+                                    rkey = (rpath, sline, eline)
+                                    if rpath and rkey in seen_reads:
+                                        wasted_events_7d.append({
+                                            "tool": "read_file",
+                                            "kind": "duplicate_read",
+                                            "session_id": cdir.name[:8],
+                                            "detail": mask_home(str(args_dict.get("Path") or ""))[:100],
+                                        })
+                                    elif rpath:
+                                        seen_reads.add(rkey)
+                                args_str = json.dumps(raw_args)
                                 m_sk = re.search(r"skills[/\\]+([A-Za-z0-9._-]+)[/\\]+SKILL\.md", args_str, re.I)
                                 if m_sk:
                                     sk_slug = m_sk.group(1).lower()
@@ -626,6 +751,24 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             if pending_compact is not None and pending_compact.get("at"):
                 pending_at_str = pending_compact["at"].astimezone().strftime("%I:%M %p").lstrip("0")
 
+            if s_swarm_calls:
+                for sc in s_swarm_calls:
+                    stall = s_max_consec_send_msg >= 4
+                    overkill = sc["tool"] == "invoke_subagent" and sc["type_name"] == "research" and sc["model"] in ("inherit", "pro")
+                    swarm_runs.append({
+                        "session_id": cdir.name[:8],
+                        "session_title": title,
+                        "tool": sc["tool"],
+                        "role": sc["role"],
+                        "type_name": sc["type_name"],
+                        "model": sc["model"],
+                        "at": sc["at"],
+                        "in_7d": sc["in_7d"],
+                        "handoffs": s_send_msg_count,
+                        "stall": stall,
+                        "overkill_model": overkill,
+                    })
+
             sessions.append({
                 "id": cdir.name[:8],
                 "title": title,
@@ -654,6 +797,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                 "compactions_count": len(compactions),
                 "coach": model_coach,
                 "had_7d": had_7d,
+                "had_prev_7d": had_prev_7d,
                 "in_coach_window": bool(s_last_dt and s_last_dt >= cutoff_coach),
                 "signals": {
                     "corrections": corrections,
@@ -734,17 +878,45 @@ def collect_transcript_telemetry() -> dict[str, Any]:
         sum(s["coach"]["savings_cr"] for s in sessions if s["had_7d"]), 2
     )
 
+    swarm_runs.sort(key=lambda r: r.get("at", ""), reverse=True)
+    swarm_by_model: Counter[str] = Counter(r["model"] for r in swarm_runs if r.get("in_7d"))
+    swarm_traces = {
+        "total_runs_7d": sum(1 for r in swarm_runs if r.get("in_7d")),
+        "total_runs_14d": len(swarm_runs),
+        "stalls_count": sum(1 for r in swarm_runs if r.get("stall")),
+        "overkill_count": sum(1 for r in swarm_runs if r.get("overkill_model")),
+        "by_model": dict(swarm_by_model),
+        "runs": swarm_runs[:20],
+    }
+
+    tool_habits_raw = {
+        "counts_7d": tool_counts_7d,
+        "counts_prev": tool_counts_prev_7d,
+        "failures_7d": tool_failures_7d,
+        "tool_err_sigs": tool_err_sigs_7d,
+        "tool_tokens_7d": tool_tokens_7d,
+        "wasted_events": wasted_events_7d,
+        "daily_tools": list(daily_tools_7d.values()),
+        "shell_file_writes": shell_file_writes_7d,
+        "full_file_reads": full_file_reads_7d,
+    }
+
     return {
         "windows": windows,
         "claude_windows": claude_windows,
         "daily_7d": daily_list,
         "model_breakdown": model_list,
-        "sessions": sessions[:15],
+        "sessions": sessions[:25],
+        "sessions_7d": [s for s in sessions if s["had_7d"]],
+        "sessions_prev_7d": [s for s in sessions if s["had_prev_7d"] and not s["had_7d"]],
         "coach_sessions": [s for s in sessions if s["in_coach_window"]],
         "active_convs_7d": sum(1 for s in sessions if s["had_7d"]),
         "active_ctx": active_ctx,
         "total_potential_savings_7d": total_potential_savings,
         "top_tools": [{"tool": k, "count": v} for k, v in tool_counts_7d.most_common(12)],
+        "tool_habits_raw": tool_habits_raw,
+        "used_slash_cmds": used_slash_cmds,
+        "swarm_traces": swarm_traces,
         "loop_alerts": loop_alerts[:5],
         "skill_usage": skill_usage,
     }
@@ -1027,6 +1199,28 @@ def collect_git_health() -> list[dict[str, Any]]:
     return results
 
 
+def load_tips_state() -> dict[str, Any]:
+    path = (
+        TIPS_STATE_PATH
+        if TIPS_STATE_PATH != _ORIG_TIPS_STATE_PATH
+        else (AGY_STATE_DIR / "tips_state.json")
+    )
+    if not path.exists():
+        return {"completed": [], "muted": [], "skipped_by_date": {}, "muted_all": False}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            return {
+                "completed": list(data.get("completed") or []),
+                "muted": list(data.get("muted") or []),
+                "skipped_by_date": dict(data.get("skipped_by_date") or {}),
+                "muted_all": bool(data.get("muted_all", False)),
+            }
+    except Exception:
+        pass
+    return {"completed": [], "muted": [], "skipped_by_date": {}, "muted_all": False}
+
+
 def build_dashboard_payload() -> dict[str, Any]:
     cfg = load_quota_config()
     active_model = detect_active_model()
@@ -1035,6 +1229,7 @@ def build_dashboard_payload() -> dict[str, Any]:
     mcp_plugins = collect_mcp_and_plugins()
     git_repos = collect_git_health()
     history = parse_history_rows(cfg.get("history", []))
+    tips_state = load_tips_state()
 
     # ---- Smart Rules & Skills Coach (local heuristics, GEMINI.md read-only) ----
     gemini_md_text = ""
@@ -1044,8 +1239,23 @@ def build_dashboard_payload() -> dict[str, Any]:
     except Exception:
         gemini_md_text = ""
     playbook = coach.build_coach_playbook(telem["coach_sessions"], skills, gemini_md_text)
+    tool_habits = coach.build_tool_habits(telem.get("tool_habits_raw") or {})
+    habits_score = coach.compute_habits_score(
+        telem.get("sessions_7d") or [],
+        telem.get("sessions_prev_7d") or [],
+        skills,
+        playbook,
+        tool_habits=tool_habits,
+    )
+    today_iso = datetime.datetime.now().astimezone().date().isoformat()
+    tip_of_the_day = coach.build_tip_of_the_day(
+        telem.get("used_slash_cmds") or set(),
+        skills,
+        tips_state=tips_state,
+        today_iso=today_iso,
+    )
     for s in telem["sessions"]:
-        s["skill_hints"] = coach.session_skill_hints(s, skills)
+        coach.enrich_session_story(s, skills, playbook)
     for s in telem["sessions"]:
         s.pop("signals", None)  # raw signals stay server-side
     del gemini_md_text
@@ -1135,6 +1345,10 @@ def build_dashboard_payload() -> dict[str, Any]:
         "active_ctx": telem["active_ctx"],
         "total_potential_savings_7d": telem["total_potential_savings_7d"],
         "top_tools": telem["top_tools"],
+        "tool_habits": tool_habits,
+        "habits_score": habits_score,
+        "tip_of_the_day": tip_of_the_day,
+        "swarm_traces": telem["swarm_traces"],
         "loop_alerts": telem["loop_alerts"],
         "coach_playbook": playbook,
         "coach_stats": coach.coach_stats(playbook),

@@ -32,10 +32,12 @@ Every widget passes the **"So what?" test**:
 - Allowlist: append rule to `GEMINI.md` (`Apply to GEMINI.md` diff modal), toggle Personal/Community Pack skills via `skills-disabled/` (backend + tests), and manage `~/.agy-dashboard/quota_config.json` with `.bak` backups and 1-click Undo.
 - `calibrated-default` + `custom` quota presets plus interactive **Calibrate** modal (`/usage` % used or remaining → estimated ceiling) and parallel `claude_windows` tracking (all figures labelled *estimated*).
 
-### 🔜 v3.2 — Coach Brain, Tool Habits, Tip of the Day & Subagent Trace
-- **AI Habits Score (0–100)** across 4 pillars (*Efficiency, Context Hygiene, Model Fit, Skill Reach*).
-- **Actionable Tool Habits** (failure rates, wasted-call detector, token cost per tool, better-tool tips, week-over-week trends).
-- **Guided "Tip of the Day"**, **Read-only Swarm & Subagent handoff view** (`invoke_subagent` traces), **Session search + JSON export**, and 3-line session stories.
+### ✅ v3.2 — Coach Brain, Tool Habits, Tip of the Day & Subagent Trace (Built)
+- **AI Habits Score (0–100)** across 4 equal 25-pt pillars (*Efficiency, Context Hygiene, Model Fit, Skill Reach*) with Week-over-Week delta and Top 3 highest-gain actions.
+- **Actionable Tool Habits** replacing raw tool counts with error rates, top error signatures, repeated/wasted-call detection, token cost by family (`Read`/`Write`/`Exec`/`MCP`/`Agent`), 7-day volume timeline, week-over-week trends, and concrete better-tool suggestions.
+- **Guided "Tip of the Day"** persisted via allowlisted `POST /api/action/tip` (`~/.agy-dashboard/tips_state.json`) with *Try It Now*, Complete, Skip, and Mute controls.
+- **Read-Only Swarm & Subagent Traces** (`invoke_subagent`, `swarm`, `run_workflow` handoffs with stall & heavy-model research flags).
+- **Session Stories + Search + JSON Export**: 3-line plain-English stories split into *Needs attention* vs. collapsible *Went well ✓*, friction-tag filtering, expandable *Try* chips (hidden on efficient sessions), and Stream-Safe-aware JSON export.
 
 ### 🔜 v3.3 — Recommended Skills, Toggles, Packs & Opt-In Audio Briefing
 - Personalized **Recommended for You** row, per-skill enable/disable toggles & Skill Packs (via `v3.1`), context-budget warnings, and opt-in **Gemini Notebook (`nlm`)** inline audio briefings for underused skills.

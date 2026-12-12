@@ -547,3 +547,731 @@ def coach_stats(cards: list[dict[str, Any]]) -> dict[str, int]:
         "high": sum(1 for c in active if c["impact"] == "high"),
         "covered_hidden": sum(1 for c in cards if c["already_covered"]),
     }
+
+
+# --------------------------------------------------------------------------- #
+# v3.2 Coach Brain: AI Habits Score, Tool Habits, Tip of the Day, Stories
+# --------------------------------------------------------------------------- #
+
+TOOL_FAMILY_MAP: dict[str, str] = {
+    "read_file": "Read",
+    "view_file": "Read",
+    "view_file_outline": "Read",
+    "view_code_item": "Read",
+    "list_dir": "Read",
+    "find_by_name": "Read",
+    "grep_search": "Read",
+    "search_web": "Read",
+    "read_url_content": "Read",
+    "edit_file": "Write",
+    "write_file": "Write",
+    "write_to_file": "Write",
+    "replace_file_content": "Write",
+    "multi_replace_file_content": "Write",
+    "run_command": "Exec",
+    "manage_task": "Exec",
+    "send_command_input": "Exec",
+    "command_status": "Exec",
+    "call_mcp_tool": "MCP",
+    "read_resource": "MCP",
+    "list_resources": "MCP",
+    "invoke_subagent": "Agent",
+    "send_message": "Agent",
+    "swarm": "Agent",
+    "run_workflow": "Agent",
+    "schedule": "Agent",
+    "manage_subagents": "Agent",
+    "define_subagent": "Agent",
+}
+
+
+def tool_family(tool_name: str) -> str:
+    low = (tool_name or "").strip().lower()
+    if low in TOOL_FAMILY_MAP:
+        return TOOL_FAMILY_MAP[low]
+    if low.startswith("mcp_") or "mcp" in low:
+        return "MCP"
+    if any(k in low for k in ("read", "list", "find", "grep", "search", "view", "get_")):
+        return "Read"
+    if any(k in low for k in ("write", "edit", "replace", "patch", "create")):
+        return "Write"
+    if any(k in low for k in ("command", "exec", "shell", "terminal")):
+        return "Exec"
+    if any(k in low for k in ("agent", "swarm", "workflow")):
+        return "Agent"
+    return "Other"
+
+
+def _score_window(
+    sessions: list[dict[str, Any]],
+    skills_by_id: dict[str, dict[str, Any]],
+    tool_fail_rate_pct: float = 0.0,
+    wasted_calls: int = 0,
+) -> dict[str, Any]:
+    """Compute the 4 × 25-point AI Habits Score pillars for a set of sessions."""
+    n = len(sessions)
+    if n == 0:
+        pillars = [
+            {"key": "efficiency", "label": "Efficiency", "score": 25, "max": 25, "status": "healthy",
+             "summary": "No sessions in window yet.", "detail": "Start chatting to measure tool retries and loops."},
+            {"key": "context", "label": "Context Hygiene", "score": 25, "max": 25, "status": "healthy",
+             "summary": "No context bloat detected.", "detail": "Keep chats under 150K or run /compact."},
+            {"key": "model_fit", "label": "Model Fit", "score": 25, "max": 25, "status": "healthy",
+             "summary": "No overkill model spend yet.", "detail": "Match lighter tiers to routine code/ops."},
+            {"key": "skill_reach", "label": "Skill Reach", "score": 20, "max": 25, "status": "healthy",
+             "summary": "No themed sessions yet.", "detail": "Skills load on demand for specialized tasks."},
+        ]
+        return {"score": 95, "pillars": pillars, "sessions": 0}
+
+    # 1. Efficiency (0-25): penalize failed calls, loops, and wasted calls
+    loop_sessions = 0
+    total_err_sigs = 0
+    total_tools = 0
+    for s in sessions:
+        sig = s.get("signals") or {}
+        tool_name, streak = sig.get("max_streak") or ("", 0)
+        if tool_name and streak >= LOOP_THRESHOLDS.get(tool_name, 6):
+            loop_sessions += 1
+        total_err_sigs += sum(int(v) for v in (sig.get("error_sigs") or {}).values())
+        total_tools += int(s.get("tools") or 0)
+
+    eff_penalty = 0.0
+    eff_penalty += min(10.0, tool_fail_rate_pct * 0.45)
+    eff_penalty += min(9.0, loop_sessions * 3.0)
+    eff_penalty += min(6.0, wasted_calls * 0.6)
+    if tool_fail_rate_pct == 0.0 and total_err_sigs > 0:
+        eff_penalty += min(8.0, total_err_sigs * 1.2)
+    eff_score = max(0, min(25, int(round(25.0 - eff_penalty))))
+
+    # 2. Context Hygiene (0-25): peak context bloat vs /compact savings
+    bloated_uncompacted = 0
+    compacted_good = 0
+    saved_pcts: list[float] = []
+    for s in sessions:
+        sig = s.get("signals") or {}
+        peak = int(sig.get("ctx_peak") or 0)
+        comp = bool(sig.get("compacted"))
+        if peak >= CTX_BLOAT_LIMIT and not comp:
+            bloated_uncompacted += 1
+        elif comp:
+            compacted_good += 1
+            lc = s.get("last_compaction") or {}
+            if float(lc.get("saved_pct") or 0) > 0:
+                saved_pcts.append(float(lc["saved_pct"]))
+
+    ctx_penalty = min(20.0, bloated_uncompacted * 6.5)
+    ctx_bonus = min(4.0, compacted_good * 1.5)
+    ctx_score = max(0, min(25, int(round(25.0 - ctx_penalty + (ctx_bonus if ctx_penalty > 0 else 0.0)))))
+
+    # 3. Model Fit (0-25): credits spent on overkill tiers
+    total_cr = sum(float(s.get("credits") or 0.0) for s in sessions)
+    savable_cr = sum(float((s.get("coach") or {}).get("savings_cr") or 0.0) for s in sessions)
+    overkill_sessions = sum(1 for s in sessions if float((s.get("coach") or {}).get("savings_cr") or 0.0) >= 0.5)
+    if total_cr > 0.2:
+        waste_ratio = min(1.0, savable_cr / total_cr)
+        model_score = max(0, min(25, int(round(25.0 * (1.0 - waste_ratio * 0.85)))))
+    else:
+        model_score = max(0, min(25, 25 - overkill_sessions * 4))
+
+    # 4. Skill Reach (0-25): matched-but-unloaded skills on themed sessions
+    themed_with_skill = 0
+    themed_loaded = 0
+    missed_pairs = 0
+    for s in sessions:
+        sig = s.get("signals") or {}
+        loaded = set(sig.get("skills_loaded") or [])
+        for t in sig.get("themes") or []:
+            if not match_installed_skills(t, skills_by_id, limit=1):
+                continue
+            themed_with_skill += 1
+            if _theme_skill_loaded(t, loaded):
+                themed_loaded += 1
+            else:
+                missed_pairs += 1
+    if themed_with_skill == 0:
+        skill_score = 22
+        skill_summary = "No specialized skill themes triggered."
+    else:
+        hit_rate = themed_loaded / themed_with_skill
+        skill_score = max(5, min(25, int(round(5.0 + 20.0 * hit_rate))))
+        skill_summary = f"Loaded matching skills in {themed_loaded}/{themed_with_skill} themed tasks."
+
+    def _pstat(sc: int) -> str:
+        return "healthy" if sc >= 20 else ("warn" if sc >= 14 else "critical")
+
+    eff_summary = (
+        "Clean tool runs — low retries and no runaway loops."
+        if eff_score >= 20
+        else f"{loop_sessions} loop session(s), {round(tool_fail_rate_pct, 1)}% tool error rate, {wasted_calls} repeated calls."
+    )
+    ctx_summary = (
+        f"Compacted {compacted_good}× cleanly" + (f" (avg {round(sum(saved_pcts)/len(saved_pcts))}% saved)." if saved_pcts else ".")
+        if bloated_uncompacted == 0 and compacted_good > 0
+        else (
+            "Whiteboard stayed lean across all chats."
+            if bloated_uncompacted == 0
+            else f"{bloated_uncompacted} session(s) passed {CTX_BLOAT_LIMIT // 1000}K tokens without /compact."
+        )
+    )
+    model_summary = (
+        "Great model-tier fit across recent chats."
+        if savable_cr < 0.5
+        else f"~{savable_cr:.2f} cr saveable across {overkill_sessions} session(s) via Carbon / Claude."
+    )
+
+    pillars = [
+        {
+            "key": "efficiency",
+            "label": "Efficiency",
+            "score": eff_score,
+            "max": 25,
+            "status": _pstat(eff_score),
+            "summary": eff_summary,
+            "detail": f"{total_tools} tool calls · {loop_sessions} loops · {wasted_calls} repeated calls",
+        },
+        {
+            "key": "context",
+            "label": "Context Hygiene",
+            "score": ctx_score,
+            "max": 25,
+            "status": _pstat(ctx_score),
+            "summary": ctx_summary,
+            "detail": f"{bloated_uncompacted} bloated un-compacted · {compacted_good} compacted",
+        },
+        {
+            "key": "model_fit",
+            "label": "Model Fit",
+            "score": model_score,
+            "max": 25,
+            "status": _pstat(model_score),
+            "summary": model_summary,
+            "detail": f"{savable_cr:.2f} cr saveable of {total_cr:.2f} cr",
+        },
+        {
+            "key": "skill_reach",
+            "label": "Skill Reach",
+            "score": skill_score,
+            "max": 25,
+            "status": _pstat(skill_score),
+            "summary": skill_summary,
+            "detail": f"{missed_pairs} missed skill match(es)",
+        },
+    ]
+    total = sum(p["score"] for p in pillars)
+    return {"score": total, "pillars": pillars, "sessions": n}
+
+
+def compute_habits_score(
+    sessions_7d: list[dict[str, Any]],
+    sessions_prev_7d: list[dict[str, Any]],
+    skills: list[dict[str, Any]],
+    playbook: list[dict[str, Any]],
+    tool_habits: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute the 0-100 AI Habits Score, WoW delta, North Star verdict, and Top 3 actions."""
+    skills_by_id = _skill_index(skills)
+    th = tool_habits or {}
+    cur = _score_window(
+        sessions_7d,
+        skills_by_id,
+        tool_fail_rate_pct=float(th.get("failure_rate_pct") or 0.0),
+        wasted_calls=int(th.get("wasted_calls_7d") or 0),
+    )
+    prev = _score_window(sessions_prev_7d, skills_by_id) if sessions_prev_7d else None
+    score = int(cur["score"])
+    prev_score = int(prev["score"]) if prev else None
+    delta = (score - prev_score) if prev_score is not None else None
+
+    status = "healthy" if score >= 80 else ("warn" if score >= 60 else "critical")
+    if status == "healthy":
+        verdict_title = f"Strong AI habits ({score}/100)"
+        verdict_sub = "Your model routing, whiteboard hygiene, and tool runs are stretching your subscription well."
+    elif status == "warn":
+        verdict_title = f"Room to save fuel ({score}/100)"
+        verdict_sub = "A few repeatable tweaks below can cut wasted retries and keep your 5-hour tank cooler."
+    else:
+        verdict_title = f"High fuel leak detected ({score}/100)"
+        verdict_sub = "Focus on the top 3 habit fixes below — they will recover the biggest chunk of credits fast."
+
+    # Rank pillars with most room to grow and link to open playbook cards
+    open_cards = [c for c in playbook if not c.get("already_covered")]
+    pillar_to_signals = {
+        "efficiency": {"retries", "loops", "corrections"},
+        "context": {"context"},
+        "model_fit": {"model-tier"},
+        "skill_reach": {"matchmaker", "workflows"},
+    }
+    top_actions: list[dict[str, Any]] = []
+    sorted_pillars = sorted(cur["pillars"], key=lambda p: p["score"])
+    for p in sorted_pillars:
+        room = p["max"] - p["score"]
+        if room <= 1:
+            continue
+        sigs = pillar_to_signals.get(p["key"], set())
+        matched = next((c for c in open_cards if c.get("signal") in sigs), None)
+        est_gain = min(room, max(2, int(round(room * 0.7))))
+        if matched:
+            top_actions.append({
+                "pillar": p["label"],
+                "pillar_key": p["key"],
+                "est_gain": est_gain,
+                "title": matched["title"],
+                "why": matched["why"],
+                "card_id": matched["id"],
+                "action_kind": matched["kind"],
+            })
+        else:
+            default_tips = {
+                "efficiency": ("Reduce repeated tool errors & loops", "Check Tool Habits on the Usage tab to spot failing commands."),
+                "context": ("Run /compact before 150K tokens", "Keep the chat whiteboard lean so every turn stays fast."),
+                "model_fit": ("Use Carbon or Orchestrator for routine code", "Save 1.0x Pro tiers for planning and multimodal QA."),
+                "skill_reach": ("Load installed skills for recurring workflows", "Open the Skills tab to preview matching playbooks."),
+            }
+            dt_title, dt_why = default_tips.get(p["key"], (p["label"], p["summary"]))
+            top_actions.append({
+                "pillar": p["label"],
+                "pillar_key": p["key"],
+                "est_gain": est_gain,
+                "title": dt_title,
+                "why": p["summary"] or dt_why,
+                "card_id": None,
+                "action_kind": "tip",
+            })
+        if len(top_actions) >= 3:
+            break
+
+    return {
+        "score": score,
+        "prev_score": prev_score,
+        "delta": delta,
+        "status": status,
+        "verdict_title": verdict_title,
+        "verdict_sub": verdict_sub,
+        "sessions_7d": len(sessions_7d),
+        "sessions_prev_7d": len(sessions_prev_7d),
+        "pillars": cur["pillars"],
+        "top_actions": top_actions,
+    }
+
+
+def build_tool_habits(raw: dict[str, Any]) -> dict[str, Any]:
+    """
+    Turn raw 7d/prev-7d tool telemetry into all 7 actionable Tool Habits insights:
+      1. Failure rate + top error signatures per tool
+      2. Wasted-call detector (repeated identical reads / commands)
+      3. Estimated token cost per tool family
+      4. Better-tool suggestions
+      5. Week-over-week trend per tool
+      6. Read/Write/Exec/MCP/Agent mix
+      7. 7-day tool timeline + raw counts
+    """
+    counts_7d: Counter[str] = raw.get("counts_7d") or Counter()
+    counts_prev: Counter[str] = raw.get("counts_prev") or Counter()
+    failures_7d: Counter[str] = raw.get("failures_7d") or Counter()
+    tool_err_sigs: dict[str, Counter[str]] = raw.get("tool_err_sigs") or {}
+    tool_tokens_7d: Counter[str] = raw.get("tool_tokens_7d") or Counter()
+    wasted_events: list[dict[str, Any]] = list(raw.get("wasted_events") or [])
+    daily_tools: list[dict[str, Any]] = list(raw.get("daily_tools") or [])
+    shell_file_writes: int = int(raw.get("shell_file_writes") or 0)
+    full_file_reads: int = int(raw.get("full_file_reads") or 0)
+
+    total_7d = sum(counts_7d.values())
+    total_prev = sum(counts_prev.values())
+    total_fail = sum(failures_7d.values())
+    fail_rate = round((total_fail / total_7d) * 100.0, 1) if total_7d > 0 else 0.0
+    wow_pct = (
+        round(((total_7d - total_prev) / total_prev) * 100.0, 1)
+        if total_prev > 0
+        else None
+    )
+
+    # Family mix + estimated token cost per family
+    fam_calls: Counter[str] = Counter()
+    fam_tokens: Counter[str] = Counter()
+    for tname, cnt in counts_7d.items():
+        fam = tool_family(tname)
+        fam_calls[fam] += cnt
+        fam_tokens[fam] += int(tool_tokens_7d.get(tname, 0))
+
+    mix: list[dict[str, Any]] = []
+    for fam in ("Read", "Write", "Exec", "MCP", "Agent", "Other"):
+        c = fam_calls.get(fam, 0)
+        if c == 0 and fam == "Other":
+            continue
+        mix.append({
+            "family": fam,
+            "calls": c,
+            "pct": round((c / total_7d) * 100.0, 1) if total_7d > 0 else 0.0,
+            "est_tokens": int(fam_tokens.get(fam, 0)),
+        })
+
+    # Per-tool rows (top 10)
+    tools_rows: list[dict[str, Any]] = []
+    for tname, cnt in counts_7d.most_common(10):
+        prev_c = int(counts_prev.get(tname, 0))
+        d_pct = round(((cnt - prev_c) / prev_c) * 100.0, 1) if prev_c > 0 else None
+        fails = int(failures_7d.get(tname, 0))
+        fr = round((fails / cnt) * 100.0, 1) if cnt > 0 else 0.0
+        sigs = [k for k, _ in (tool_err_sigs.get(tname) or Counter()).most_common(3)]
+        tools_rows.append({
+            "tool": tname,
+            "family": tool_family(tname),
+            "count": cnt,
+            "prev_count": prev_c,
+            "delta_pct": d_pct,
+            "failures": fails,
+            "fail_rate_pct": fr,
+            "est_tokens": int(tool_tokens_7d.get(tname, 0)),
+            "top_errors": sigs,
+        })
+
+    # Actionable better-tool suggestions
+    suggestions: list[dict[str, Any]] = []
+    if fail_rate >= 10.0 and total_fail >= 3:
+        top_failing = max(tools_rows, key=lambda r: r["failures"], default=None)
+        if top_failing and top_failing["failures"] > 0:
+            err_hint = f" (top: {', '.join(top_failing['top_errors'])})" if top_failing["top_errors"] else ""
+            suggestions.append({
+                "id": "th-fail-rate",
+                "impact": "high" if fail_rate >= 18.0 else "med",
+                "title": f"Cut {top_failing['tool']} failure rate ({top_failing['fail_rate_pct']}%)",
+                "why": f"{top_failing['failures']} of {top_failing['count']} `{top_failing['tool']}` calls failed{err_hint}.",
+                "action_hint": "Add a GEMINI.md rule from the Coach Playbook so AGY avoids repeating the same failure.",
+            })
+
+    if len(wasted_events) >= 2:
+        suggestions.append({
+            "id": "th-wasted-calls",
+            "impact": "high" if len(wasted_events) >= 6 else "med",
+            "title": f"Eliminate {len(wasted_events)} repeated identical tool calls",
+            "why": "Re-reading unchanged file ranges or re-running identical commands burns context without new info.",
+            "action_hint": "Batch independent reads in parallel and diagnose failed commands before retrying.",
+        })
+
+    if shell_file_writes >= 2:
+        suggestions.append({
+            "id": "th-shell-writes",
+            "impact": "med",
+            "title": "Use edit_file / write_file instead of shell file writes",
+            "why": f"Detected {shell_file_writes} shell commands writing files (Add-Content / Set-Content / echo >).",
+            "action_hint": "Built-in file tools are atomic, avoid PowerShell quoting bugs, and stay inside the sandbox.",
+        })
+
+    if full_file_reads >= 8 and counts_7d.get("read_file", 0) >= 12:
+        suggestions.append({
+            "id": "th-ranged-reads",
+            "impact": "low",
+            "title": "Use StartLine/EndLine or grep_search before full reads",
+            "why": f"{full_file_reads} `read_file` calls read from the start without line bounds.",
+            "action_hint": "Targeted line ranges keep your chat whiteboard leaner and delay /compact.",
+        })
+
+    if counts_7d.get("run_command", 0) >= 20 and fam_calls.get("MCP", 0) == 0:
+        suggestions.append({
+            "id": "th-use-mcp",
+            "impact": "low",
+            "title": "Offload inspections to your configured MCP servers",
+            "why": f"{counts_7d['run_command']} shell commands ran with 0 MCP tool calls in 7 days.",
+            "action_hint": "Use Playwright, Chrome DevTools, Dart-Flutter, or Supabase MCP tools for structured diagnostics.",
+        })
+
+    # Week-over-week spike detector
+    for row in tools_rows:
+        if row["prev_count"] >= 5 and row["delta_pct"] is not None and row["delta_pct"] >= 60.0:
+            suggestions.append({
+                "id": f"th-spike-{row['tool']}",
+                "impact": "med",
+                "title": f"{row['tool']} spiked +{int(round(row['delta_pct']))}% vs last week",
+                "why": f"Jumped from {row['prev_count']} → {row['count']} calls in 7 days (~{row['est_tokens'] // 1000}K est. tokens).",
+                "action_hint": "Check if a new repo or flaky command is causing extra retries.",
+            })
+            break
+
+    so_what = (
+        f"{total_7d} tool calls in 7d ({fail_rate}% error rate, {len(wasted_events)} repeated calls)."
+        if total_7d > 0
+        else "No tool calls recorded in the last 7 days yet."
+    )
+
+    return {
+        "total_calls_7d": total_7d,
+        "prev_calls_7d": total_prev,
+        "wow_pct": wow_pct,
+        "total_failures_7d": total_fail,
+        "failure_rate_pct": fail_rate,
+        "wasted_calls_7d": len(wasted_events),
+        "wasted_examples": wasted_events[:6],
+        "mix": mix,
+        "daily_timeline": daily_tools,
+        "tools": tools_rows,
+        "suggestions": suggestions[:5],
+        "so_what": so_what,
+    }
+
+
+DAILY_TIPS_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "tip-cmd-compact",
+        "category": "Slash Command",
+        "cmd": "/compact",
+        "title": "Use /compact before your whiteboard hits 150K",
+        "why": "Every turn re-reads your entire chat whiteboard. Compacting at ~120K shrinks context by 60–75% while keeping decisions intact.",
+        "how_it_helps": "Cuts per-turn token burn and keeps long coding sessions snappy.",
+        "try_prompt": "/compact",
+    },
+    {
+        "id": "tip-cmd-plan",
+        "category": "Slash Command",
+        "cmd": "/plan",
+        "title": "Start multi-file changes with /plan",
+        "why": "Writing a quick phased checklist before editing prevents mid-build detours and duplicate rewrites.",
+        "how_it_helps": "Tags each phase with the right model tier so you don't burn Pro quota on mechanical edits.",
+        "try_prompt": "/plan break this task into small verifiable steps with recommended models",
+    },
+    {
+        "id": "tip-cmd-grill-me",
+        "category": "Slash Command",
+        "cmd": "/grill-me",
+        "title": "Resolve fuzzy requirements fast with /grill-me",
+        "why": "Interactive one-question-at-a-time interviews catch wrong assumptions before a single file is touched.",
+        "how_it_helps": "Eliminates 'that's not what I meant' correction loops.",
+        "try_prompt": "/grill-me let's lock down the requirements before we write code",
+    },
+    {
+        "id": "tip-cmd-learn",
+        "category": "Slash Command",
+        "cmd": "/learn",
+        "title": "Turn any correction into a permanent rule with /learn",
+        "why": "If you corrected AGY twice about the same quirk, saving a 1-line rule to GEMINI.md fixes it for every future chat.",
+        "how_it_helps": "Compounds your personal setup over time so repeat friction drops to zero.",
+        "try_prompt": "/learn remember this preference for future sessions",
+    },
+    {
+        "id": "tip-cmd-boost",
+        "category": "Slash Command",
+        "cmd": "/boost",
+        "title": "Reach for /boost on tricky debugging or audits",
+        "why": "Triggers deeper planning, multi-angle checks, and rigorous verification before declaring done.",
+        "how_it_helps": "Catches subtle edge cases and security bugs in one pass instead of 5 back-and-forth turns.",
+        "try_prompt": "/boost audit this module for edge cases and security issues",
+    },
+    {
+        "id": "tip-cmd-wrapup",
+        "category": "Slash Command",
+        "cmd": "/wrapup",
+        "title": "Close sessions cleanly with /wrapup",
+        "why": "Verifies build/tests, updates knowledge/log.md, logs credit usage, and syncs your setup across machines.",
+        "how_it_helps": "Makes picking up tomorrow (or on another computer) effortless in 10 seconds.",
+        "try_prompt": "/wrapup",
+    },
+    {
+        "id": "tip-cmd-schedule",
+        "category": "Slash Command",
+        "cmd": "/schedule",
+        "title": "Use /schedule instead of manual polling",
+        "why": "One-shot timers and recurring checks wake AGY automatically without burning tokens in a wait loop.",
+        "how_it_helps": "Keeps long builds or background checks completely hands-free.",
+        "try_prompt": "/schedule check the build status in 10 minutes",
+    },
+    {
+        "id": "tip-workflow-dual-pool",
+        "category": "Habit",
+        "cmd": "",
+        "title": "Balance Gemini & Claude pools before hitting 70%",
+        "why": "Gemini (Neon/Carbon/Hydrogen/Orchestrator) and Claude (Opus/Sonnet) draw from two independent quota pools.",
+        "how_it_helps": "Doubles your effective weekly throughput and avoids mid-sprint cooldowns.",
+        "try_prompt": "Check my current workflow and tell me whether Orchestrator (Carbon) or Claude Sonnet fits best next.",
+    },
+]
+
+
+def build_tip_of_the_day(
+    used_slash_cmds: set[str],
+    skills: list[dict[str, Any]],
+    tips_state: dict[str, Any] | None = None,
+    today_iso: str = "",
+) -> dict[str, Any]:
+    """
+    Pick one bite-sized daily tip targeting untried slash commands or high-fit unused skills.
+    Respects completed / skipped / muted flags stored in ~/.agy-dashboard/tips_state.json.
+    """
+    st = tips_state if isinstance(tips_state, dict) else {}
+    completed: set[str] = set(str(x) for x in (st.get("completed") or []))
+    muted: set[str] = set(str(x) for x in (st.get("muted") or []))
+    skipped_today: set[str] = set(str(x) for x in (st.get("skipped_by_date") or {}).get(today_iso, []))
+    muted_all = bool(st.get("muted_all", False))
+
+    candidates: list[dict[str, Any]] = []
+    # Prioritize untried slash commands first
+    for item in DAILY_TIPS_CATALOG:
+        cmd = item.get("cmd", "")
+        is_untried = bool(cmd) and (cmd.lower() not in used_slash_cmds)
+        candidates.append({
+            **item,
+            "priority": 0 if is_untried else 2,
+            "skill_slug": None,
+        })
+
+    # Add up to 4 high-fit unused Personal / Plugin / Curated CLI skills
+    unused_good = [
+        s for s in skills
+        if int(s.get("used_count") or 0) == 0
+        and s.get("source") in ("Personal", "Plugin", "Curated CLI")
+    ][:4]
+    for sk in unused_good:
+        slug = str(sk.get("id", ""))
+        candidates.append({
+            "id": f"tip-skill-{slug.lower()}",
+            "category": f"Unused {sk.get('source', '')} Skill",
+            "cmd": "",
+            "title": f"Try the installed /{slug} skill",
+            "why": f"You already have `{slug}` installed ({sk.get('source', '')}), but haven't triggered it in recent chats.",
+            "how_it_helps": str(sk.get("desc", ""))[:180],
+            "try_prompt": f"Use the {slug} skill to help me with my current task",
+            "priority": 1,
+            "skill_slug": slug,
+        })
+
+    candidates.sort(key=lambda x: (x["priority"], x["id"]))
+    active_pool = [
+        c for c in candidates
+        if c["id"] not in completed and c["id"] not in muted and c["id"] not in skipped_today
+    ]
+    # If all skipped today, allow cycling back through non-completed/non-muted
+    if not active_pool:
+        active_pool = [c for c in candidates if c["id"] not in completed and c["id"] not in muted]
+
+    day_seed = sum(ord(ch) for ch in (today_iso or "2026-01-01"))
+    chosen = None
+    if not muted_all and active_pool:
+        # Pick deterministically for the day among top-priority tier
+        top_prio = active_pool[0]["priority"]
+        tier_pool = [c for c in active_pool if c["priority"] == top_prio]
+        chosen = dict(tier_pool[day_seed % len(tier_pool)])
+        chosen.pop("priority", None)
+
+    return {
+        "tip": chosen,
+        "muted_all": muted_all,
+        "completed_count": len(completed),
+        "total_tips": len(candidates),
+        "today": today_iso,
+    }
+
+
+def enrich_session_story(
+    session: dict[str, Any],
+    skills: list[dict[str, Any]],
+    playbook: list[dict[str, Any]] | None = None,
+) -> None:
+    """
+    Enrich a session dict in-place with v3.2 3-line story, friction tags,
+    improvement_score, needs_attention flag, and rich Try chips (hidden when efficient).
+    """
+    sig = session.get("signals") or {}
+    coach_info = session.get("coach") or {}
+    savings = float(coach_info.get("savings_cr") or 0.0)
+    err_sigs = sig.get("error_sigs") or {}
+    err_total = sum(int(v) for v in err_sigs.values())
+    corr_count = len(sig.get("corrections") or [])
+    streak_tool, streak_n = sig.get("max_streak") or ("", 0)
+    has_loop = bool(streak_tool and streak_n >= LOOP_THRESHOLDS.get(streak_tool, 6))
+    ctx_peak = int(sig.get("ctx_peak") or 0)
+    compacted = bool(sig.get("compacted"))
+    has_bloat = ctx_peak >= CTX_BLOAT_LIMIT and not compacted
+    raw_hints = session_skill_hints(session, skills, limit=2)
+
+    friction_tags: list[str] = []
+    improvement_score = 0
+    if savings >= 0.5:
+        friction_tags.append("model-tier")
+        improvement_score += int(round(min(30, savings * 6)))
+    if has_bloat:
+        friction_tags.append("context-bloat")
+        improvement_score += 20
+    if err_total >= 2:
+        friction_tags.append("retries")
+        improvement_score += min(20, err_total * 5)
+    if has_loop:
+        friction_tags.append("loop")
+        improvement_score += 18
+    if corr_count >= 1:
+        friction_tags.append("corrections")
+        improvement_score += min(15, corr_count * 7)
+    if raw_hints:
+        friction_tags.append("missed-skill")
+        improvement_score += 8
+
+    needs_attention = improvement_score > 0
+
+    # Build rich Try chips (suppressed completely on already-efficient sessions!)
+    playbook_by_slug = {
+        str(c.get("skill_slug") or "").lower(): c
+        for c in (playbook or [])
+        if c.get("kind") == "underused_skill" and c.get("skill_slug")
+    }
+    by_id = _skill_index(skills)
+    rich_hints: list[dict[str, Any]] = []
+    if needs_attention and raw_hints:
+        themes = sig.get("themes") or []
+        for h in raw_hints:
+            slug = h["slug"]
+            sk = by_id.get(slug.lower()) or {}
+            matched_theme = next(
+                (t for t in WORKFLOW_THEMES if t["key"] in themes and (slug.lower() in t["skills"] or any(k.strip(" ./") in slug.lower() for k in t["kw"] if len(k.strip(" ./")) >= 4))),
+                None,
+            )
+            theme_lbl = matched_theme["label"].lower() if matched_theme else "this workflow"
+            pb_card = playbook_by_slug.get(slug.lower())
+            rich_hints.append({
+                "slug": slug,
+                "source": h["source"],
+                "why": f"This session worked on {theme_lbl} without loading an installed skill.",
+                "how_it_helps": str(sk.get("desc") or f"Gives AGY proven steps for {theme_lbl}.")[:180],
+                "copy_prompt": f"Use the {slug} skill for this {theme_lbl} task and follow its checklist.",
+                "card_id": pb_card["id"] if (pb_card and not pb_card.get("already_covered")) else None,
+            })
+
+    # 3-line plain-English story: (1) What happened, (2) What stood out, (3) Next move
+    turns = int(session.get("turns") or 0)
+    tools = int(session.get("tools") or 0)
+    credits = float(session.get("credits") or 0.0)
+    model = str(session.get("primary_model") or "Unknown")
+    line1 = f"Ran {turns} turns ({tools} tools, {credits:.2f} cr) on {model} with {session.get('cache_hit_pct', 0)}% cache reuse."
+
+    standouts: list[str] = []
+    if savings >= 0.5:
+        standouts.append(f"~{savings:.2f} cr saveable on a lighter tier")
+    if has_bloat:
+        standouts.append(f"whiteboard peaked at {ctx_peak // 1000}K without /compact")
+    if err_total >= 2:
+        standouts.append(f"{err_total} shell error retries")
+    if has_loop:
+        standouts.append(f"{streak_n}× consecutive `{streak_tool}` streak")
+    if corr_count >= 1:
+        standouts.append(f"{corr_count} user correction(s)")
+    if rich_hints:
+        standouts.append(f"matching skill `/{rich_hints[0]['slug']}` wasn't loaded")
+
+    if standouts:
+        line2 = "Stood out: " + "; ".join(standouts[:3]) + "."
+    else:
+        line2 = "Stood out: Smooth run — good model fit, lean context, and zero retry loops."
+
+    if savings >= 0.5:
+        line3 = f"Next move: Start similar chats on {coach_info.get('recommended', 'a lighter tier')}."
+    elif has_bloat:
+        line3 = "Next move: Run /compact once the whiteboard crosses 120K."
+    elif has_loop or err_total >= 2:
+        line3 = "Next move: Apply the matching Coach Playbook rule to GEMINI.md to prevent repeats."
+    elif rich_hints:
+        line3 = f"Next move: Trigger /{rich_hints[0]['slug']} next time this workflow comes up."
+    else:
+        line3 = "Next move: Keep this exact workflow — no changes needed."
+
+    session["improvement_score"] = improvement_score
+    session["needs_attention"] = needs_attention
+    session["friction_tags"] = friction_tags
+    session["story_lines"] = [line1, line2, line3]
+    session["skill_hints"] = rich_hints
+

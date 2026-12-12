@@ -14,7 +14,7 @@ import {
   showToast,
 } from "./util.js";
 import { activateTab, openSkillModalBySlug } from "./ui.js";
-import { actionsEnabled, applyCoachRuleFlow, openCalibrateModal } from "./actions.js";
+import { actionsEnabled, applyCoachRuleFlow, openCalibrateModal, updateTipFlow } from "./actions.js";
 
 function buildHeadline(w5, ctx, openCards) {
   if (ctx && ctx.state !== "compacted_pending" && ctx.status === "critical") {
@@ -140,6 +140,94 @@ function renderWhiteboardCard(ctx) {
   `;
 }
 
+function renderHomeHabitsStrip(hs) {
+  if (!hs || typeof hs.score !== "number") return "";
+  const deltaTxt =
+    hs.delta === null || hs.delta === undefined
+      ? "First 7d baseline"
+      : hs.delta > 0
+      ? `▲ +${hs.delta} vs last week`
+      : hs.delta < 0
+      ? `▼ ${hs.delta} vs last week`
+      : "Steady vs last week";
+  const pillStatus = hs.status === "critical" ? "crit" : hs.status === "warn" ? "warn" : "ok";
+  const pillarsHtml = (hs.pillars || [])
+    .map((p) => {
+      const pct = Math.round((p.score / Math.max(1, p.max)) * 100);
+      const cls = p.status === "critical" ? "is-crit" : p.status === "warn" ? "is-warn" : "is-ok";
+      return `
+        <div class="pillar-mini">
+          <div class="pillar-mini-head">
+            <span>${esc(p.label)}</span>
+            <strong class="mono tabular">${p.score}/${p.max}</strong>
+          </div>
+          <div class="pillar-track"><div class="pillar-fill ${cls}" style="width:${pct}%"></div></div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="card-panel card-panel-sm">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <h3 class="panel-title">AI Habits Score</h3>
+          ${renderInfoBtn("habits_score")}
+        </div>
+        ${renderStatusPill(pillStatus, `${hs.score}/100`)}
+      </div>
+      <div class="habits-rail-meta">
+        <span class="meter-caption">${esc(deltaTxt)} · ${fmtNum(hs.sessions_7d || 0)} chats (7d)</span>
+        <button type="button" class="btn btn-sm" data-goto-tab="coach">Details →</button>
+      </div>
+      <div class="pillar-mini-grid">${pillarsHtml}</div>
+    </div>
+  `;
+}
+
+function renderHomeTipCard(tipPayload) {
+  if (!tipPayload) return "";
+  const lt = state.localTipState;
+  const mutedAll = tipPayload.muted_all || lt.mutedAll;
+  const tip = tipPayload.tip;
+  const isLocallyHidden = tip && (lt.completed.includes(tip.id) || lt.muted.includes(tip.id) || lt.skipped.includes(tip.id));
+
+  if (mutedAll) {
+    return `
+      <div class="card-panel card-panel-sm tip-card-muted">
+        <div class="panel-head" style="margin-bottom:0;">
+          <span class="meter-caption">Daily tips are muted (${tipPayload.completed_count || 0} completed).</span>
+          <button type="button" class="btn btn-sm" data-tip-op="unmute_all">Show Daily Tips</button>
+        </div>
+      </div>
+    `;
+  }
+  if (!tip || isLocallyHidden) return "";
+
+  return `
+    <div class="card-panel card-panel-sm tip-card">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <span class="tag-chip">${esc(tip.category || "Daily Tip")}</span>
+          <h3 class="panel-title">Tip of the Day</h3>
+          ${renderInfoBtn("tip_of_day")}
+        </div>
+        <span class="meter-unit mono">${tipPayload.completed_count || 0}/${tipPayload.total_tips || 0} done</span>
+      </div>
+      <div class="action-title" style="margin-bottom:4px;">${esc(tip.title)}</div>
+      <p class="action-why" style="margin-bottom:4px;">${esc(tip.why)}</p>
+      <p class="meter-caption" style="margin-bottom:10px;"><strong>How it helps:</strong> ${esc(tip.how_it_helps)}</p>
+      <div class="action-foot">
+        <button type="button" class="btn btn-primary btn-sm" data-tip-try="${esc(tip.try_prompt || "")}">Try It Now</button>
+        ${tip.skill_slug ? `<button type="button" class="btn btn-sm" data-home-skill="${esc(tip.skill_slug)}">Preview Skill</button>` : ""}
+        <button type="button" class="btn btn-sm" data-tip-op="complete" data-tip-id="${esc(tip.id)}">✓ Complete</button>
+        <button type="button" class="btn btn-sm" data-tip-op="skip" data-tip-id="${esc(tip.id)}">Skip</button>
+        <button type="button" class="btn btn-sm" data-tip-op="mute_all" title="Mute all daily tips">Mute</button>
+      </div>
+    </div>
+  `;
+}
+
 export function renderHome(onStateChange, onLiveRefresh) {
   const root = document.getElementById("panel-home");
   if (!root) return;
@@ -233,9 +321,9 @@ export function renderHome(onStateChange, onLiveRefresh) {
                 <strong>Coach:</strong> ${esc(s.coach?.recommended || "")} — ${esc(s.coach?.reason || "")}
               </div>
               ${
-                s.skill_hints && s.skill_hints.length
-                  ? `<div class="try-row"><span>Matching skills to try:</span>${s.skill_hints
-                      .map((h) => `<button type="button" class="try-chip" data-home-skill="${esc(h.slug)}">/${esc(h.slug)}</button>`)
+                s.needs_attention && s.skill_hints && s.skill_hints.length
+                  ? `<div class="try-row"><span>Try next time:</span>${s.skill_hints
+                      .map((h) => `<button type="button" class="try-chip" data-home-skill="${esc(h.slug)}" title="${esc(h.why || "")}">/${esc(h.slug)}</button>`)
                       .join("")}</div>`
                   : ""
               }
@@ -262,6 +350,8 @@ export function renderHome(onStateChange, onLiveRefresh) {
     <div class="split-focus">
       <!-- Primary 65% Action & Story Column -->
       <div class="stack-md">
+        ${renderHomeTipCard(state.data.tip_of_the_day)}
+
         <div class="card-panel">
           <div class="panel-head">
             <div class="panel-title-row">
@@ -288,6 +378,8 @@ export function renderHome(onStateChange, onLiveRefresh) {
 
       <!-- Sticky 35% Fuel & Whiteboard HUD Rail -->
       <aside class="rail-sticky" aria-label="Subscription fuel and chat whiteboard meters">
+        ${renderHomeHabitsStrip(state.data.habits_score)}
+
         <div class="card-panel card-panel-sm">
           <div class="panel-head">
             <div class="panel-title-row">
@@ -368,5 +460,11 @@ export function renderHome(onStateChange, onLiveRefresh) {
       showToast("Marked action as done ✓");
       if (onStateChange) onStateChange();
     };
+  });
+  root.querySelectorAll("[data-tip-try]").forEach((btn) => {
+    btn.onclick = () => copyToClipboard(btn.dataset.tipTry, "Copied prompt — paste into Antigravity");
+  });
+  root.querySelectorAll("[data-tip-op]").forEach((btn) => {
+    btn.onclick = () => updateTipFlow(btn.dataset.tipOp, btn.dataset.tipId || "", refreshCb);
   });
 }

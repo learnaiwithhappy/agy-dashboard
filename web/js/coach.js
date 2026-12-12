@@ -1,4 +1,4 @@
-// AGY Dashboard v3 — Coach Tab (Playbook Cards, Recent Session Stories, History & Slash Cheat Sheet)
+// AGY Dashboard v3.2 — Coach Tab (AI Habits Score, Playbook, Session Stories, Swarm Traces, Tip of the Day)
 
 import { state, toggleCoachCardState } from "./state.js";
 import {
@@ -13,7 +13,7 @@ import {
   showToast,
 } from "./util.js";
 import { openSkillModalBySlug } from "./ui.js";
-import { actionsEnabled, applyCoachRuleFlow } from "./actions.js";
+import { actionsEnabled, applyCoachRuleFlow, updateTipFlow } from "./actions.js";
 
 const KIND_LABELS = {
   rule: "Rule (GEMINI.md)",
@@ -21,6 +21,15 @@ const KIND_LABELS = {
   underused_skill: "Underused Skill",
   efficiency: "Efficiency Habit",
 };
+
+const SESSION_TAG_DEFS = [
+  ["all", "All"],
+  ["model-tier", "Model Tier"],
+  ["context-bloat", "Context Bloat"],
+  ["retries", "Retries"],
+  ["loop", "Tool Loop"],
+  ["missed-skill", "Missed Skill"],
+];
 
 function renderEvidenceList(card) {
   return (card.evidence || [])
@@ -34,6 +43,352 @@ function renderEvidenceList(card) {
     .join("");
 }
 
+function renderHabitsScoreCard(hs, cards, canAct) {
+  if (!hs || typeof hs.score !== "number") return "";
+  const pillStatus = hs.status === "critical" ? "crit" : hs.status === "warn" ? "warn" : "ok";
+  const deltaBadge =
+    hs.delta === null || hs.delta === undefined
+      ? `<span class="tag-chip">First 7-day baseline</span>`
+      : hs.delta > 0
+      ? renderStatusPill("ok", `▲ +${hs.delta} vs last week`)
+      : hs.delta < 0
+      ? renderStatusPill("warn", `▼ ${hs.delta} vs last week`)
+      : `<span class="tag-chip">Steady vs last week (0)</span>`;
+
+  const pillarsHtml = (hs.pillars || [])
+    .map((p) => {
+      const pct = Math.round((p.score / Math.max(1, p.max)) * 100);
+      const cls = p.status === "critical" ? "is-crit" : p.status === "warn" ? "is-warn" : "is-ok";
+      const stPill = p.status === "critical" ? "crit" : p.status === "warn" ? "warn" : "ok";
+      return `
+        <div class="pillar-card">
+          <div class="panel-head" style="margin-bottom:4px;">
+            <strong style="font-size:13px;">${esc(p.label)}</strong>
+            ${renderStatusPill(stPill, `${p.score}/${p.max}`)}
+          </div>
+          <div class="pillar-track"><div class="pillar-fill ${cls}" style="width:${pct}%"></div></div>
+          <div class="meter-caption" style="margin-top:6px;">${esc(p.summary)}</div>
+          <div class="meter-unit mono" style="font-size:11px;margin-top:2px;">${esc(p.detail || "")}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const topActions = hs.top_actions || [];
+  const topActionsHtml = topActions.length
+    ? `
+      <div class="habits-top-actions">
+        <div class="meter-caption" style="font-weight:600;margin-bottom:6px;">Top ${topActions.length} Highest-Gain Actions</div>
+        <div class="stack-sm">
+          ${topActions
+            .map((act) => {
+              const linkedCard = act.card_id ? cards.find((c) => c.id === act.card_id) : null;
+              const canApply =
+                linkedCard &&
+                (linkedCard.kind === "rule" || linkedCard.kind === "underused_skill") &&
+                !linkedCard.already_covered;
+              return `
+                <div class="session-callout">
+                  <div>
+                    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                      <span class="tag-chip">+${act.est_gain} pts · ${esc(act.pillar)}</span>
+                      <strong>${esc(act.title)}</strong>
+                    </div>
+                    <div class="meter-caption" style="margin-top:2px;">${esc(act.why)}</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+                    ${
+                      linkedCard
+                        ? `<button type="button" class="btn btn-primary btn-sm" data-hs-copy="${esc(linkedCard.id)}">Copy Prompt</button>`
+                        : ""
+                    }
+                    ${
+                      canApply && canAct
+                        ? `<button type="button" class="btn btn-sm" data-hs-apply="${esc(linkedCard.id)}">Apply</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="card-panel">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <h2 class="panel-title">AI Habits Score</h2>
+          ${renderInfoBtn("habits_score")}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          ${deltaBadge}
+          ${renderStatusPill(pillStatus, `${hs.score} / 100`)}
+        </div>
+      </div>
+      <div class="habits-hero-row">
+        <div class="habits-score-badge status-${pillStatus}">
+          <span class="habits-score-num tabular">${hs.score}</span>
+          <span class="habits-score-den">/ 100</span>
+        </div>
+        <div>
+          <div class="action-title">${esc(hs.verdict_title)}</div>
+          <p class="so-what" style="margin-bottom:0;">${esc(hs.verdict_sub)}</p>
+        </div>
+      </div>
+      <div class="pillar-grid">${pillarsHtml}</div>
+      ${topActionsHtml}
+    </div>
+  `;
+}
+
+function renderCoachTipCard(tipPayload) {
+  if (!tipPayload) return "";
+  const lt = state.localTipState;
+  const mutedAll = tipPayload.muted_all || lt.mutedAll;
+  const tip = tipPayload.tip;
+  const isLocallyHidden = tip && (lt.completed.includes(tip.id) || lt.muted.includes(tip.id) || lt.skipped.includes(tip.id));
+
+  if (mutedAll) {
+    return `
+      <div class="card-panel card-panel-sm" style="margin-bottom:14px;">
+        <div class="panel-head" style="margin-bottom:0;">
+          <span class="meter-caption">Daily tips muted (${tipPayload.completed_count || 0} done).</span>
+          <button type="button" class="btn btn-sm" data-coach-tip-op="unmute_all">Unmute</button>
+        </div>
+      </div>
+    `;
+  }
+  if (!tip || isLocallyHidden) return "";
+
+  return `
+    <div class="card-panel card-panel-sm tip-card" style="margin-bottom:14px;">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <h3 class="panel-title">Tip of the Day</h3>
+          ${renderInfoBtn("tip_of_day")}
+        </div>
+        <span class="tag-chip">${esc(tip.category || "Tip")}</span>
+      </div>
+      <div class="action-title" style="font-size:14px;margin-bottom:4px;">${esc(tip.title)}</div>
+      <p class="meter-caption" style="margin-bottom:6px;">${esc(tip.why)}</p>
+      <p class="meter-caption" style="margin-bottom:10px;"><strong>Helps by:</strong> ${esc(tip.how_it_helps)}</p>
+      <div class="action-foot">
+        <button type="button" class="btn btn-primary btn-sm" data-coach-tip-try="${esc(tip.try_prompt || "")}">Try It Now</button>
+        <button type="button" class="btn btn-sm" data-coach-tip-op="complete" data-coach-tip-id="${esc(tip.id)}">✓ Done</button>
+        <button type="button" class="btn btn-sm" data-coach-tip-op="skip" data-coach-tip-id="${esc(tip.id)}">Skip</button>
+        <button type="button" class="btn btn-sm" data-coach-tip-op="mute_all">Mute</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderSessionStoryCard(s, idx, canAct) {
+  const tot = Math.max(1, s.input_tokens + s.cache_tokens + s.output_tokens);
+  const pFresh = Math.round((s.input_tokens / tot) * 100);
+  const pCache = Math.round((s.cache_tokens / tot) * 100);
+  const pOut = Math.max(1, 100 - pFresh - pCache);
+  const hasSavings = Number(s.coach?.savings_cr || 0) > 0;
+  const story = Array.isArray(s.story_lines) ? s.story_lines : [];
+  const tags = Array.isArray(s.friction_tags) ? s.friction_tags : [];
+  const showTry = Boolean(s.needs_attention && s.skill_hints && s.skill_hints.length);
+
+  const tryChipsHtml = showTry
+    ? `
+      <div class="try-row">
+        <span>Try next time:</span>
+        ${s.skill_hints
+          .map((h) => {
+            const key = `${s.id}::${h.slug}`;
+            const isOpen = state.expandedTryKey === key;
+            return `<button type="button" class="try-chip ${isOpen ? "is-open" : ""}" data-try-toggle="${esc(key)}" aria-expanded="${isOpen ? "true" : "false"}">/${esc(h.slug)} ${isOpen ? "▴" : "▾"}</button>`;
+          })
+          .join("")}
+      </div>
+      ${s.skill_hints
+        .map((h) => {
+          const key = `${s.id}::${h.slug}`;
+          if (state.expandedTryKey !== key) return "";
+          return `
+            <div class="try-detail-box">
+              <div><strong>Why /${esc(h.slug)} fits this session:</strong> ${esc(h.why || "")}</div>
+              <div class="meter-caption" style="margin-top:4px;"><strong>How it helps:</strong> ${esc(h.how_it_helps || "")}</div>
+              <div class="action-foot" style="margin-top:8px;">
+                <button type="button" class="btn btn-primary btn-sm" data-try-copy="${esc(h.copy_prompt || "")}">Copy Prompt</button>
+                <button type="button" class="btn btn-sm" data-coach-skill="${esc(h.slug)}">Preview Skill</button>
+                ${
+                  h.card_id && canAct
+                    ? `<button type="button" class="btn btn-sm" data-try-apply="${esc(h.card_id)}">Apply to GEMINI.md</button>`
+                    : ""
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join("")}
+    `
+    : "";
+
+  return `
+    <div class="session-row ${s.active ? "is-live" : ""}">
+      <div class="session-head">
+        <div>
+          <div class="session-title">${esc(maskSessionTitle(s, idx))}</div>
+          <div class="session-meta">
+            <span>${esc(fmtAge(s))} (${esc(s.updated_at)})</span>
+            <span>Model: <strong>${esc(s.primary_model)}</strong></span>
+            <span>${fmtNum(s.turns)} turns · ${fmtNum(s.tools)} tools</span>
+            <span><strong>${s.credits.toFixed(2)} cr</strong></span>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          ${
+            hasSavings
+              ? renderStatusPill("warn", `Save ~${s.coach.savings_cr.toFixed(2)} cr`)
+              : s.needs_attention
+              ? renderStatusPill("warn", "Review")
+              : renderStatusPill("ok", "Went well")
+          }
+          <span class="tag-chip tabular">Cache ${s.cache_hit_pct}%</span>
+          <span class="tag-chip tabular">Whiteboard ${fmtK(s.last_turn_ctx)}</span>
+        </div>
+      </div>
+
+      ${
+        story.length
+          ? `<ul class="story-list">${story.map((ln) => `<li>${esc(ln)}</li>`).join("")}</ul>`
+          : ""
+      }
+
+      ${
+        tags.length
+          ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin:6px 0;">${tags
+              .map((t) => `<span class="tag-chip">${esc(t)}</span>`)
+              .join("")}</div>`
+          : ""
+      }
+
+      <div class="tok-bar" title="Fresh: ${fmtNum(s.input_tokens)} | Cache: ${fmtNum(s.cache_tokens)} | Output: ${fmtNum(s.output_tokens)}">
+        <div class="tok-seg-fresh" style="width:${pFresh}%"></div>
+        <div class="tok-seg-cache" style="width:${pCache}%"></div>
+        <div class="tok-seg-out" style="width:${pOut}%"></div>
+      </div>
+      <div class="tok-legend">
+        <span><i class="legend-swatch swatch-fresh"></i>Fresh: <strong>${fmtK(s.input_tokens)}</strong></span>
+        <span><i class="legend-swatch swatch-cache"></i>Cache: <strong>${fmtK(s.cache_tokens)}</strong></span>
+        <span><i class="legend-swatch swatch-out"></i>Output: <strong>${fmtK(s.output_tokens)}</strong></span>
+      </div>
+
+      ${tryChipsHtml}
+    </div>
+  `;
+}
+
+function renderSwarmTracesCard(swarm) {
+  if (!swarm) return "";
+  const runs = swarm.runs || [];
+  const total7d = Number(swarm.total_runs_7d || 0);
+  const stalls = Number(swarm.stalls_count || 0);
+  const overkill = Number(swarm.overkill_count || 0);
+
+  const bodyHtml = runs.length
+    ? `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Parent Session</th>
+              <th>Tool / Role</th>
+              <th>Model Tier</th>
+              <th>Handoffs</th>
+              <th>Health</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${runs
+              .slice(0, 12)
+              .map((r, i) => {
+                const sessLabel = state.streamSafe
+                  ? `Session #${i + 1} [Stream-Safe]`
+                  : `${r.session_id} · ${String(r.session_title || "").slice(0, 48)}`;
+                const healthPill = r.stall
+                  ? renderStatusPill("crit", "Stall loop")
+                  : r.overkill_model
+                  ? renderStatusPill("warn", "Use flash_lite")
+                  : renderStatusPill("ok", "Clean");
+                return `
+                  <tr>
+                    <td class="mono meter-unit" style="white-space:nowrap;">${esc(r.at || "—")}</td>
+                    <td style="font-size:12px;">${esc(sessLabel)}</td>
+                    <td><span class="tag-chip mono">${esc(r.tool)}</span> <span class="meter-caption">${esc(r.role)}</span></td>
+                    <td class="mono">${esc(r.model || "inherit")}</td>
+                    <td class="mono tabular">${fmtNum(r.handoffs || 0)}</td>
+                    <td>${healthPill}</td>
+                  </tr>
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `
+    : `<p class="meter-caption">No <code>invoke_subagent</code>, <code>swarm</code>, or <code>run_workflow</code> runs recorded in the last 14 days.</p>`;
+
+  return `
+    <div class="card-panel">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <h2 class="panel-title">Swarm &amp; Subagent Traces (Read-Only)</h2>
+          ${renderInfoBtn("swarm_traces")}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <span class="tag-chip tabular">${fmtNum(total7d)} runs (7d)</span>
+          ${stalls > 0 ? renderStatusPill("crit", `${stalls} stall(s)`) : renderStatusPill("ok", "0 stalls")}
+          ${overkill > 0 ? renderStatusPill("warn", `${overkill} heavy research`) : ""}
+        </div>
+      </div>
+      <p class="so-what">So what: Verify subagent handoffs stay lean—delegate read-only research to <code>flash_lite</code> (12× lighter) and spot stalled loops early.</p>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function exportSessionsJson(filteredSessions) {
+  const payload = filteredSessions.map((s, idx) => ({
+    id: state.streamSafe ? `session-${idx + 1}` : s.id,
+    title: maskSessionTitle(s, idx),
+    updated_at: s.updated_at,
+    primary_model: s.primary_model,
+    tier: s.tier,
+    turns: s.turns,
+    tools: s.tools,
+    credits: s.credits,
+    cache_hit_pct: s.cache_hit_pct,
+    last_turn_ctx: s.last_turn_ctx,
+    needs_attention: Boolean(s.needs_attention),
+    improvement_score: s.improvement_score || 0,
+    friction_tags: s.friction_tags || [],
+    story_lines: s.story_lines || [],
+    coach: s.coach || {},
+  }));
+  const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), stream_safe: state.streamSafe, sessions: payload }, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `agy-sessions-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`Exported ${payload.length} session(s) to JSON ✓`);
+}
+
 export function renderCoach(onStateChange, onLiveRefresh) {
   const root = document.getElementById("panel-coach");
   if (!root) return;
@@ -45,6 +400,9 @@ export function renderCoach(onStateChange, onLiveRefresh) {
   const sessions = state.data.sessions || [];
   const slashCommands = state.data.slash_commands || [];
   const history = state.data.history || [];
+  const habitsScore = state.data.habits_score || null;
+  const tipPayload = state.data.tip_of_the_day || null;
+  const swarmTraces = state.data.swarm_traces || null;
 
   const openCount = cards.filter((c) => !c.already_covered && !state.coachHandled[c.id]).length;
   const handledCount = Object.keys(state.coachHandled).length;
@@ -126,68 +484,35 @@ export function renderCoach(onStateChange, onLiveRefresh) {
       </div>
     `;
 
-  const sessionsHtml = sessions.length
-    ? sessions
-        .map((s, idx) => {
-          const tot = Math.max(1, s.input_tokens + s.cache_tokens + s.output_tokens);
-          const pFresh = Math.round((s.input_tokens / tot) * 100);
-          const pCache = Math.round((s.cache_tokens / tot) * 100);
-          const pOut = Math.max(1, 100 - pFresh - pCache);
-          const hasSavings = Number(s.coach?.savings_cr || 0) > 0;
+  // Session search & friction tag filter
+  const sq = state.sessionQuery.trim().toLowerCase();
+  const filteredSessions = sessions.filter((s, idx) => {
+    const tags = s.friction_tags || [];
+    if (state.sessionTag !== "all" && !tags.includes(state.sessionTag)) return false;
+    if (!sq) return true;
+    const hay = `${maskSessionTitle(s, idx)} ${s.primary_model} ${tags.join(" ")} ${(s.story_lines || []).join(" ")}`.toLowerCase();
+    return hay.includes(sq);
+  });
 
-          return `
-            <div class="session-row ${s.active ? "is-live" : ""}">
-              <div class="session-head">
-                <div>
-                  <div class="session-title">${esc(maskSessionTitle(s, idx))}</div>
-                  <div class="session-meta">
-                    <span>${esc(fmtAge(s))} (${esc(s.updated_at)})</span>
-                    <span>Model: <strong>${esc(s.primary_model)}</strong></span>
-                    <span>${fmtNum(s.turns)} turns · ${fmtNum(s.tools)} tools</span>
-                    <span><strong>${s.credits.toFixed(2)} cr</strong></span>
-                  </div>
-                </div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                  ${renderStatusPill(s.cache_hit_pct >= 70 ? "ok" : "warn", `Cache ${s.cache_hit_pct}%`)}
-                  <span class="tag-chip tabular">Whiteboard ${fmtK(s.last_turn_ctx)}</span>
-                </div>
-              </div>
+  const needsAttention = filteredSessions
+    .filter((s) => s.needs_attention)
+    .sort((a, b) => Number(b.improvement_score || 0) - Number(a.improvement_score || 0));
+  const wentWell = filteredSessions.filter((s) => !s.needs_attention);
 
-              <div class="tok-bar" title="Fresh: ${fmtNum(s.input_tokens)} | Cache: ${fmtNum(s.cache_tokens)} | Output: ${fmtNum(s.output_tokens)}">
-                <div class="tok-seg-fresh" style="width:${pFresh}%"></div>
-                <div class="tok-seg-cache" style="width:${pCache}%"></div>
-                <div class="tok-seg-out" style="width:${pOut}%"></div>
-              </div>
-              <div class="tok-legend">
-                <span><i class="legend-swatch swatch-fresh"></i>Fresh: <strong>${fmtK(s.input_tokens)}</strong></span>
-                <span><i class="legend-swatch swatch-cache"></i>Cache: <strong>${fmtK(s.cache_tokens)}</strong></span>
-                <span><i class="legend-swatch swatch-out"></i>Output: <strong>${fmtK(s.output_tokens)}</strong></span>
-              </div>
+  const attentionHtml = needsAttention.length
+    ? needsAttention.map((s, idx) => renderSessionStoryCard(s, idx, canAct)).join("")
+    : `<div class="session-callout" style="border-color:var(--ok-border);background:var(--ok-soft);"><span><strong>✓ Zero sessions need attention</strong> in this filter.</span>${renderStatusPill("ok", "Clean")}</div>`;
 
-              <div class="session-callout">
-                <div>
-                  <strong>Model Fit: ${esc(s.coach?.recommended || "")}</strong>
-                  <span class="meter-caption"> — ${esc(s.coach?.reason || "")}</span>
-                </div>
-                ${
-                  hasSavings
-                    ? renderStatusPill("warn", `Save ~${s.coach.savings_cr.toFixed(2)} cr`)
-                    : renderStatusPill("ok", "Optimal")
-                }
-              </div>
-
-              ${
-                s.skill_hints && s.skill_hints.length
-                  ? `<div class="try-row"><span>Installed skills that matched this work:</span>${s.skill_hints
-                      .map((h) => `<button type="button" class="try-chip" data-coach-skill="${esc(h.slug)}" title="${esc(h.source)} skill">/${esc(h.slug)}</button>`)
-                      .join("")}</div>`
-                  : ""
-              }
-            </div>
-          `;
-        })
-        .join("")
-    : `<p class="meter-caption">No recent sessions found.</p>`;
+  const wentWellHtml = wentWell.length
+    ? `
+      <details class="went-well-group">
+        <summary><strong>Went well ✓ (${wentWell.length})</strong> — efficient sessions with no coaching alerts</summary>
+        <div class="stack-sm" style="margin-top:10px;">
+          ${wentWell.map((s, idx) => renderSessionStoryCard(s, idx + needsAttention.length, canAct)).join("")}
+        </div>
+      </details>
+    `
+    : "";
 
   const slashHtml = slashCommands
     .map(
@@ -255,6 +580,8 @@ export function renderCoach(onStateChange, onLiveRefresh) {
   root.innerHTML = `
     <div class="split-focus">
       <div class="stack-md">
+        ${renderHabitsScoreCard(habitsScore, cards, canAct)}
+
         <div class="card-panel">
           <div class="panel-head">
             <div class="panel-title-row">
@@ -263,7 +590,7 @@ export function renderCoach(onStateChange, onLiveRefresh) {
             </div>
             <span class="tag-chip tabular">${state.data.coach_sessions_scanned || 0} chats · ${handledCount} handled · ${stats.covered_hidden || 0} in GEMINI.md</span>
           </div>
-          <p class="so-what">So what: Every card below comes from real friction in your last ${state.data.coach_lookback_days || 14} days. Copy the prompt into AGY to fix the habit permanently.</p>
+          <p class="so-what">So what: Every card below comes from real friction in your last ${state.data.coach_lookback_days || 14} days. Apply to GEMINI.md or copy the prompt into AGY to fix the habit permanently.</p>
 
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
             <div class="pill-bar" role="group" aria-label="Filter coach cards">
@@ -290,19 +617,36 @@ export function renderCoach(onStateChange, onLiveRefresh) {
         <div class="card-panel">
           <div class="panel-head">
             <div class="panel-title-row">
-              <h2 class="panel-title">Recent Sessions (${sessions.length})</h2>
+              <h2 class="panel-title">Session Stories (${filteredSessions.length})</h2>
               ${renderInfoBtn("token_mix")}
             </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input type="search" class="input-field" id="coachSessionSearch" placeholder="Search sessions, models, tags..." value="${esc(state.sessionQuery)}" aria-label="Search recent sessions" style="width:220px;" />
+              <button type="button" class="btn btn-sm" id="coachExportJsonBtn">Export JSON</button>
+            </div>
           </div>
-          <p class="so-what">So what: Check Cache Hit % (aim for 70%+) and whether a lighter model or matching skill could have saved credits.</p>
-          <div class="stack-sm">${sessionsHtml}</div>
+          <p class="so-what">So what: Sessions with room to save credits or prevent retries float to the top; clean runs collapse into "Went well ✓".</p>
+
+          <div class="pill-bar" role="group" aria-label="Filter sessions by friction" style="margin-bottom:14px;">
+            ${SESSION_TAG_DEFS.map(
+              ([id, lbl]) =>
+                `<button type="button" class="pill-btn" data-sess-tag="${id}" aria-pressed="${state.sessionTag === id ? "true" : "false"}">${esc(lbl)}</button>`
+            ).join("")}
+          </div>
+
+          <div class="meter-caption" style="font-weight:600;margin-bottom:8px;">Needs attention (${needsAttention.length})</div>
+          <div class="stack-sm" id="coachSessionsList">${attentionHtml}</div>
+          ${wentWellHtml}
         </div>
+
+        ${renderSwarmTracesCard(swarmTraces)}
 
         ${historyHtml}
       </div>
 
-      <!-- Sticky Right Rail: Everyday Slash Command Cheat Sheet -->
-      <aside class="rail-sticky" aria-label="Slash command cheat sheet">
+      <!-- Sticky Right Rail: Tip of the Day + Slash Command Cheat Sheet -->
+      <aside class="rail-sticky" aria-label="Daily tip and slash command cheat sheet">
+        ${renderCoachTipCard(tipPayload)}
         <div class="card-panel card-panel-sm">
           <div class="panel-head">
             <h3 class="panel-title">Slash Command Cheat Sheet</h3>
@@ -317,18 +661,28 @@ export function renderCoach(onStateChange, onLiveRefresh) {
   root.querySelectorAll("[data-pb-filter]").forEach((btn) => {
     btn.onclick = () => {
       state.coachFilter = btn.dataset.pbFilter;
-      renderCoach(onStateChange);
+      renderCoach(onStateChange, onLiveRefresh);
     };
   });
 
   root.querySelector("#pbToggleHandled")?.addEventListener("change", (e) => {
     state.coachShowHandled = e.target.checked;
-    renderCoach(onStateChange);
+    renderCoach(onStateChange, onLiveRefresh);
   });
 
   root.querySelector("#pbToggleCovered")?.addEventListener("change", (e) => {
     state.coachShowCovered = e.target.checked;
-    renderCoach(onStateChange);
+    renderCoach(onStateChange, onLiveRefresh);
+  });
+
+  root.querySelectorAll("[data-hs-copy]").forEach((btn) => {
+    btn.onclick = () => {
+      const card = cards.find((c) => c.id === btn.dataset.hsCopy);
+      if (card) copyToClipboard(card.agy_prompt, "Copied AGY prompt — paste into Antigravity");
+    };
+  });
+  root.querySelectorAll("[data-hs-apply]").forEach((btn) => {
+    btn.onclick = () => applyCoachRuleFlow(btn.dataset.hsApply, refreshCb);
   });
 
   root.querySelector("#coachPlaybookList")?.addEventListener("click", (e) => {
@@ -353,8 +707,54 @@ export function renderCoach(onStateChange, onLiveRefresh) {
     }
   });
 
+  root.querySelectorAll("[data-sess-tag]").forEach((btn) => {
+    btn.onclick = () => {
+      state.sessionTag = btn.dataset.sessTag;
+      renderCoach(onStateChange, onLiveRefresh);
+    };
+  });
+
+  root.querySelector("#coachSessionSearch")?.addEventListener("input", (e) => {
+    state.sessionQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    renderCoach(onStateChange, onLiveRefresh);
+    const nextInput = document.getElementById("coachSessionSearch");
+    if (nextInput) {
+      nextInput.focus();
+      nextInput.setSelectionRange(pos, pos);
+    }
+  });
+
+  root.querySelector("#coachExportJsonBtn")?.addEventListener("click", () => {
+    exportSessionsJson(filteredSessions);
+  });
+
+  root.querySelectorAll("[data-try-toggle]").forEach((btn) => {
+    btn.onclick = () => {
+      const k = btn.dataset.tryToggle;
+      state.expandedTryKey = state.expandedTryKey === k ? "" : k;
+      renderCoach(onStateChange, onLiveRefresh);
+    };
+  });
+
+  root.querySelectorAll("[data-try-copy]").forEach((btn) => {
+    btn.onclick = () => copyToClipboard(btn.dataset.tryCopy, "Copied skill prompt — paste into Antigravity");
+  });
+
+  root.querySelectorAll("[data-try-apply]").forEach((btn) => {
+    btn.onclick = () => applyCoachRuleFlow(btn.dataset.tryApply, refreshCb);
+  });
+
   root.querySelectorAll("[data-coach-skill]").forEach((btn) => {
     btn.onclick = () => openSkillModalBySlug(btn.dataset.coachSkill);
+  });
+
+  root.querySelectorAll("[data-coach-tip-try]").forEach((btn) => {
+    btn.onclick = () => copyToClipboard(btn.dataset.coachTipTry, "Copied prompt — paste into Antigravity");
+  });
+
+  root.querySelectorAll("[data-coach-tip-op]").forEach((btn) => {
+    btn.onclick = () => updateTipFlow(btn.dataset.coachTipOp, btn.dataset.coachTipId || "", refreshCb);
   });
 
   root.querySelectorAll("[data-copy-slash]").forEach((btn) => {
@@ -364,7 +764,7 @@ export function renderCoach(onStateChange, onLiveRefresh) {
   root.querySelector("#coachHistorySearch")?.addEventListener("input", (e) => {
     state.historyQuery = e.target.value;
     const pos = e.target.selectionStart;
-    renderCoach(onStateChange);
+    renderCoach(onStateChange, onLiveRefresh);
     const nextInput = document.getElementById("coachHistorySearch");
     if (nextInput) {
       nextInput.focus();

@@ -37,8 +37,20 @@ export const METRIC_TOOLTIPS = {
     body: "Cache Read tokens reuse prompt history cheaply. High Fresh Input with low Cache Hit % means frequent context resets or huge tool outputs.",
   },
   top_tools: {
-    title: "Top Tools & Loop Detector",
-    body: "Counts real tool calls over 7 days. Six or more identical tool calls in a row flags a potential retry loop where a rule or skill could unblock the agent faster.",
+    title: "Actionable Tool Habits",
+    body: "Analyzes 7-day tool calls for error rates, repeated identical reads/commands, token cost by tool family, and week-over-week spikes so you can turn friction into rules.",
+  },
+  habits_score: {
+    title: "AI Habits Score (0–100)",
+    body: "4 equal 25-point pillars: Efficiency (tool retries & loops), Context Hygiene (/compact & whiteboard peaks), Model Fit (right tier for the job), and Skill Reach (loading matching skills).",
+  },
+  tip_of_day: {
+    title: "Guided Tip of the Day",
+    body: "One bite-sized daily upgrade targeting slash commands or installed skills you haven't tried yet. Complete, skip, or mute anytime.",
+  },
+  swarm_traces: {
+    title: "Swarm & Subagent Traces",
+    body: "Read-only timeline of invoke_subagent, swarm, and run_workflow handoffs from local transcripts, flagging stalls or heavy-model research subagents.",
   },
   playbook: {
     title: "Coach Playbook",

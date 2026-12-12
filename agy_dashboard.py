@@ -275,7 +275,7 @@ def make_handler(
                 self._send_json(200, {"history": action_engine.history(50)})
                 return
 
-            if path in ("/api/action/preview", "/api/action/apply", "/api/action/undo"):
+            if path in ("/api/action/preview", "/api/action/apply", "/api/action/undo", "/api/action/tip"):
                 self._send_err(405, "method_not_allowed", "Use POST for action endpoints.")
                 return
 
@@ -308,7 +308,7 @@ def make_handler(
                 return
 
             path = self.path.split("?", 1)[0]
-            if path not in ("/api/action/preview", "/api/action/apply", "/api/action/undo"):
+            if path not in ("/api/action/preview", "/api/action/apply", "/api/action/undo", "/api/action/tip"):
                 self._send_err(404, "not_found", "Unknown POST endpoint.")
                 return
 
@@ -362,6 +362,15 @@ def make_handler(
                         self._send_err(400, "invalid_params", "Apply requires 'preview_id' string.")
                         return
                     res = action_engine.apply(pid)
+                    self._send_json(200, res)
+                elif path == "/api/action/tip":
+                    op = body.get("op")
+                    tid = body.get("tip_id") or ""
+                    day = body.get("today") or ""
+                    if not isinstance(op, str):
+                        self._send_err(400, "invalid_params", "Tip update requires 'op' string.")
+                        return
+                    res = action_engine.update_tip_state(op, str(tid), str(day))
                     self._send_json(200, res)
                 else:
                     aid = body.get("action_id")

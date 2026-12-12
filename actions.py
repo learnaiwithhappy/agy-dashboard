@@ -129,6 +129,7 @@ class ActionEngine:
         self.wall_clock = wall_clock or _default_wall_clock
 
         self.quota_config_path = self.state_dir / "quota_config.json"
+        self.tips_state_path = self.state_dir / "tips_state.json"
         self.backups_dir = self.state_dir / "backups"
         self.audit_log_path = self.state_dir / "actions.jsonl"
 
@@ -770,6 +771,64 @@ class ActionEngine:
                     "can_undo": can_undo,
                 })
             return out
+
+    def update_tip_state(self, op: str, tip_id: str = "", today_iso: str = "") -> dict[str, Any]:
+        """Allowlisted state update for Guided Tip of the Day (~/.agy-dashboard/tips_state.json)."""
+        if op not in ("complete", "skip", "mute", "mute_all", "unmute_all", "reset"):
+            raise ActionError(400, "invalid_params", f"Unsupported tip operation '{op}'.")
+        if op in ("complete", "skip", "mute"):
+            if not isinstance(tip_id, str) or not CARD_ID_RE.match(tip_id):
+                raise ActionError(400, "invalid_params", "tip_id must match ^[a-z0-9][a-z0-9._-]{0,80}$.")
+
+        day_key = (
+            today_iso
+            if isinstance(today_iso, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", today_iso)
+            else self.wall_clock().astimezone().date().isoformat()
+        )
+
+        with self._lock:
+            doc: dict[str, Any] = {"completed": [], "muted": [], "skipped_by_date": {}, "muted_all": False}
+            if self.tips_state_path.exists():
+                try:
+                    loaded = json.loads(self.tips_state_path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict):
+                        doc["completed"] = list(loaded.get("completed") or [])
+                        doc["muted"] = list(loaded.get("muted") or [])
+                        doc["skipped_by_date"] = dict(loaded.get("skipped_by_date") or {})
+                        doc["muted_all"] = bool(loaded.get("muted_all", False))
+                except Exception:
+                    pass
+
+            if op == "complete":
+                if tip_id not in doc["completed"]:
+                    doc["completed"].append(tip_id)
+            elif op == "mute":
+                if tip_id not in doc["muted"]:
+                    doc["muted"].append(tip_id)
+            elif op == "skip":
+                sk = list(doc["skipped_by_date"].get(day_key) or [])
+                if tip_id not in sk:
+                    sk.append(tip_id)
+                # Keep only recent 7 date keys to avoid unbounded growth
+                doc["skipped_by_date"][day_key] = sk
+                keys = sorted(doc["skipped_by_date"].keys())[-7:]
+                doc["skipped_by_date"] = {k: doc["skipped_by_date"][k] for k in keys}
+            elif op == "mute_all":
+                doc["muted_all"] = True
+            elif op == "unmute_all":
+                doc["muted_all"] = False
+            elif op == "reset":
+                doc = {"completed": [], "muted": [], "skipped_by_date": {}, "muted_all": False}
+
+            data = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+            _atomic_write_bytes(self.tips_state_path, data)
+            return {
+                "ok": True,
+                "op": op,
+                "tip_id": tip_id,
+                "muted_all": doc["muted_all"],
+                "completed_count": len(doc["completed"]),
+            }
 
     # ------------------------------------------------------------------ #
     # Audit log I/O (private; never leak internal paths on read)

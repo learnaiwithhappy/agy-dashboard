@@ -20,7 +20,8 @@ export function renderUsage(onRefresh) {
   const claudeWindows = state.data.claude_windows || [];
   const daily = state.data.daily_7d || [];
   const models = state.data.model_breakdown || [];
-  const tools = state.data.top_tools || [];
+  const toolHabits = state.data.tool_habits || null;
+  const tools = toolHabits ? toolHabits.tools || [] : state.data.top_tools || [];
   const loops = state.data.loop_alerts || [];
   const sessions = state.data.sessions || [];
   const savings = Number(state.data.total_potential_savings_7d || 0);
@@ -146,23 +147,132 @@ export function renderUsage(onRefresh) {
         .join("")
     : `<p class="meter-caption">No model turns recorded in the last 7 days.</p>`;
 
-  const maxToolCount = Math.max(1, ...tools.map((t) => Number(t.count || 0)));
-  const toolsHtml = tools.length
-    ? tools
-        .slice(0, 8)
-        .map((t) => {
-          const w = Math.max(5, Math.round((t.count / maxToolCount) * 100));
+  // Actionable Tool Habits (all 7 v3.2 insights)
+  const thTotal = Number(toolHabits?.total_calls_7d || 0);
+  const thFailRate = Number(toolHabits?.failure_rate_pct || 0);
+  const thWasted = Number(toolHabits?.wasted_calls_7d || 0);
+  const thWow = toolHabits?.wow_pct;
+  const thWowTxt =
+    thWow === null || thWow === undefined
+      ? "New 7d baseline"
+      : thWow > 0
+      ? `+${thWow}% vs prior 7d`
+      : `${thWow}% vs prior 7d`;
+  const thMix = toolHabits?.mix || [];
+  const thTimeline = toolHabits?.daily_timeline || [];
+  const thSuggestions = toolHabits?.suggestions || [];
+  const maxDayTools = Math.max(1, ...thTimeline.map((d) => Number(d.calls || 0)));
+
+  const mixStripHtml = thMix.length
+    ? thMix
+        .map(
+          (m) => `
+          <div class="mix-chip">
+            <span class="mix-fam">${esc(m.family)}</span>
+            <strong class="mono tabular">${fmtNum(m.calls)}</strong>
+            <span class="meter-unit">${m.pct}% · ~${fmtK(m.est_tokens)} tok</span>
+          </div>
+        `
+        )
+        .join("")
+    : `<span class="meter-caption">No tool calls recorded in the last 7 days.</span>`;
+
+  const toolTimelineHtml = thTimeline.length
+    ? thTimeline
+        .map((d) => {
+          const h = d.calls > 0 ? Math.max(8, Math.round((d.calls / maxDayTools) * 100)) : 2;
           return `
-            <div class="hbar-item">
-              <div class="hbar-meta">
-                <span class="mono">${esc(t.tool)}</span>
-                <span class="mono meter-unit">${fmtNum(t.count)} calls</span>
-              </div>
-              <div class="hbar-rail"><div class="hbar-bar" style="width:${w}%"></div></div>
+            <div class="mini-bar-col" title="${esc(d.label)}: ${fmtNum(d.calls)} tool calls">
+              <div class="mini-bar-well"><div class="mini-bar-fill" style="height:${h}%"></div></div>
+              <span class="mini-bar-lbl">${esc(d.label.split(" ")[0])}</span>
             </div>
           `;
         })
         .join("")
+    : "";
+
+  const suggestionsHtml = thSuggestions.length
+    ? thSuggestions
+        .map((sg) => {
+          const pill =
+            sg.impact === "high"
+              ? renderStatusPill("crit", "High impact")
+              : sg.impact === "med"
+              ? renderStatusPill("warn", "Med impact")
+              : renderStatusPill("ok", "Quick win");
+          return `
+            <div class="action-card">
+              <div class="action-head">
+                <div class="action-title">${esc(sg.title)}</div>
+                ${pill}
+              </div>
+              <p class="action-why">${esc(sg.why)}</p>
+              <div class="meter-caption"><strong>Next move:</strong> ${esc(sg.action_hint)}</div>
+            </div>
+          `;
+        })
+        .join("")
+    : `
+      <div class="session-callout" style="border-color:var(--ok-border);background:var(--ok-soft);">
+        <div>
+          <strong>✓ Tool habits look clean this week</strong>
+          <div class="meter-caption">Low failure rate (${thFailRate}%) and minimal repeated identical tool calls.</div>
+        </div>
+        ${renderStatusPill("ok", "Healthy")}
+      </div>
+    `;
+
+  const toolsTableHtml = tools.length
+    ? `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Family</th>
+              <th>7d Calls</th>
+              <th>WoW</th>
+              <th>Error Rate</th>
+              <th>Est. Tokens</th>
+              <th>Top Error Signatures</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tools
+              .slice(0, 10)
+              .map((t) => {
+                const deltaStr =
+                  t.delta_pct === null || t.delta_pct === undefined
+                    ? "—"
+                    : t.delta_pct > 0
+                    ? `+${Math.round(t.delta_pct)}%`
+                    : `${Math.round(t.delta_pct)}%`;
+                const errPill =
+                  Number(t.fail_rate_pct || 0) >= 15
+                    ? renderStatusPill("crit", `${t.fail_rate_pct}% (${t.failures})`)
+                    : Number(t.fail_rate_pct || 0) > 0
+                    ? renderStatusPill("warn", `${t.fail_rate_pct}% (${t.failures})`)
+                    : `<span class="meter-unit">0%</span>`;
+                const errs = (t.top_errors || []).length
+                  ? (t.top_errors || []).map((e) => `<span class="tag-chip mono">${esc(e)}</span>`).join(" ")
+                  : `<span class="meter-unit">—</span>`;
+                return `
+                  <tr>
+                    <td class="mono" style="font-weight:500;">${esc(t.tool)}</td>
+                    <td><span class="tag-chip">${esc(t.family || "Other")}</span></td>
+                    <td class="mono tabular"><strong>${fmtNum(t.count)}</strong></td>
+                    <td class="mono meter-unit">${esc(deltaStr)}</td>
+                    <td>${errPill}</td>
+                    <td class="mono tabular meter-unit">${fmtK(t.est_tokens || 0)}</td>
+                    <td>${errs}</td>
+                  </tr>
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `
     : `<p class="meter-caption">No tool calls recorded in the last 7 days.</p>`;
 
   const loopsHtml = loops.length
@@ -246,29 +356,43 @@ export function renderUsage(onRefresh) {
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="card-panel">
-          <div class="panel-head">
-            <div class="panel-title-row">
-              <h2 class="panel-title">Top Tools (Last 7 Days)</h2>
-              ${renderInfoBtn("top_tools")}
-            </div>
-            <span class="tag-chip">Actionable Tool Habits in v3.2</span>
+      <div class="card-panel">
+        <div class="panel-head">
+          <div class="panel-title-row">
+            <h2 class="panel-title">Actionable Tool Habits (Last 7 Days)</h2>
+            ${renderInfoBtn("top_tools")}
           </div>
-          <p class="so-what">So what: Heavy <code>run_command</code> or <code>read_file</code> counts can often be replaced by dedicated MCP analyzers or targeted search.</p>
-          <div class="hbar-stack">${toolsHtml}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <span class="tag-chip tabular">${fmtNum(thTotal)} calls · ${esc(thWowTxt)}</span>
+            ${renderStatusPill(thFailRate >= 15 ? "crit" : thFailRate >= 6 ? "warn" : "ok", `${thFailRate}% errors`)}
+            ${thWasted > 0 ? renderStatusPill("warn", `${thWasted} repeated calls`) : renderStatusPill("ok", "0 wasted repeats")}
+          </div>
+        </div>
+        <p class="so-what">So what: Turns raw tool counts into error rates, repeated calls, token cost by family, and concrete better-tool swaps.</p>
+
+        <div class="tool-hud-grid">
+          <div>
+            <div class="meter-caption" style="margin-bottom:6px;font-weight:600;">Read / Write / Exec / MCP / Agent Mix &amp; Est. Tokens</div>
+            <div class="mix-grid">${mixStripHtml}</div>
+          </div>
+          <div>
+            <div class="meter-caption" style="margin-bottom:6px;font-weight:600;">7-Day Tool Volume</div>
+            <div class="mini-timeline">${toolTimelineHtml}</div>
+          </div>
         </div>
 
-        <div class="card-panel">
-          <div class="panel-head">
-            <div class="panel-title-row">
-              <h2 class="panel-title">Loop Detector &amp; Retry Alerts</h2>
-              ${renderInfoBtn("top_tools")}
-            </div>
+        <div class="grid-2" style="margin-top:14px;">
+          <div class="stack-sm">
+            <div class="meter-caption" style="font-weight:600;">Recommended Tool Improvements</div>
+            ${suggestionsHtml}
           </div>
-          <p class="so-what">So what: Flags 6+ consecutive calls to one tool — a sign the agent got stuck and needs a clearer rule or skill.</p>
-          <div class="stack-sm">${loopsHtml}</div>
+          <div class="stack-sm">
+            <div class="meter-caption" style="font-weight:600;">Loop Detector &amp; Retry Alerts</div>
+            ${loopsHtml}
+          </div>
         </div>
+
+        <div style="margin-top:16px;">${toolsTableHtml}</div>
       </div>
     </div>
   `;

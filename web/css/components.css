@@ -1129,3 +1129,238 @@
   flex-direction: column;
   gap: 5px;
 }
+
+/* v3.2 Coach Brain — AI Habits Score, Pillars, Tip of the Day, Tool Habits, Session Stories */
+.habits-hero-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.habits-score-badge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.habits-score-num {
+  font-family: var(--font-display);
+  font-size: 28px;
+  line-height: 30px;
+  font-weight: 700;
+}
+
+.habits-score-den {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.habits-rail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.pillar-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pillar-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pillar-card {
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+}
+
+.pillar-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pillar-mini-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pillar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--track);
+  overflow: hidden;
+}
+
+.pillar-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+}
+
+.pillar-fill.is-ok {
+  background: var(--ok);
+}
+
+.pillar-fill.is-warn {
+  background: var(--warn);
+}
+
+.pillar-fill.is-crit {
+  background: var(--crit);
+}
+
+.habits-top-actions {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.tip-card {
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface) 42%);
+}
+
+.tip-card-muted {
+  opacity: 0.82;
+}
+
+.tool-hud-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 14px;
+  padding: 12px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.mix-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mix-chip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 96px;
+}
+
+.mix-fam {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.mini-timeline {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 64px;
+}
+
+.mini-bar-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+}
+
+.mini-bar-well {
+  flex: 1;
+  width: 100%;
+  background: var(--track);
+  border-radius: 4px;
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.mini-bar-fill {
+  width: 100%;
+  background: var(--accent);
+  border-radius: 4px 4px 0 0;
+}
+
+.mini-bar-lbl {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.story-list {
+  margin: 8px 0 6px 18px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--text);
+}
+
+.try-chip.is-open {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.try-detail-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.went-well-group {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.went-well-group > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-muted);
+  padding: 4px 0;
+}
+
+.went-well-group > summary:hover {
+  color: var(--text);
+}
+
+@media (max-width: 820px) {
+  .pillar-grid,
+  .tool-hud-grid {
+    grid-template-columns: 1fr;
+  }
+}

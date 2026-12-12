@@ -31,10 +31,12 @@ Every widget answers three plain-English questions: *What does this mean for me?
    * **Rolling 5-Hour, 24-Hour & 7-Day Quota Gauges + Claude / GPT Separate Pool** with `ⓘ` plain-English tooltips and an interactive **Calibrate** modal matching Antigravity's `/usage` readout.
    * **7-Day Daily Credit Spend Chart** & **Model Split / Dual-Pool Balance** (`Argon 1.00x`, `Carbon 0.25x`, `Hydrogen 0.08x`, and separate `Claude / GPT` pool).
    * **7-Day Token Mix & Cache Hit %** (`Fresh Input` vs. `Cache Read` vs. `Output`).
-   * **Top Tools & Loop Detector** flagging sessions with 6+ consecutive identical tool calls.
+   * **Actionable Tool Habits & Loop Detector** turning 7-day tool calls into error rates, error signatures, repeated/wasted-call detection, Read/Write/Exec/MCP/Agent token mix, 7-day volume timeline, and better-tool swap tips.
 3. **Coach**
+   * **AI Habits Score (0–100)** across 4 × 25-pt pillars (*Efficiency, Context Hygiene, Model Fit, Skill Reach*) with Week-over-Week delta and Top 3 highest-point-gain actions.
+   * **Guided Tip of the Day** targeting untried slash commands and installed skills with *Try It Now*, Complete, Skip, and Mute controls.
    * **Coach Playbook** scanning local transcripts (zero AI calls, zero token cost) for repeated corrections, shell error signatures, underused skills, starter `SKILL.md` ideas, and un-compacted context bloat — with 1-click **Apply to GEMINI.md** diff preview, `.bak` backups, and **Undo**.
-   * **Recent Sessions Breakdown** + **Logged Milestone Credit History** + sticky **Slash Command Cheat Sheet** right rail.
+   * **Session Stories + Search + JSON Export** splitting sessions into *Needs attention* (3-line plain-English story + expandable *Try* chips) vs. collapsible *Went well ✓* (Try chips hidden), plus **Read-Only Swarm & Subagent Traces**, **Logged Milestone Credit History**, and the sticky **Slash Command Cheat Sheet** right rail.
 4. **Skills**
    * **260px Left Facet Sidebar with Live Counts** across **Status** (`My Stack`, `Used`, `Unused`, `Bookmarked`), **Source** (`Personal`, `Plugin`, `Curated CLI`, `Community Pack`), and **Category** (with optional `~/.agy-dashboard/skill_categories.json` overrides).
    * Responsive 3-column skill card grid with 1-click prompt copy, bookmarks, and a full `SKILL.md` preview modal.

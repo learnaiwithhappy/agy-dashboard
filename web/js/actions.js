@@ -194,6 +194,33 @@ export async function applyCoachRuleFlow(cardId, onRefresh) {
   }
 }
 
+export async function updateTipFlow(op, tipId = "", onRefresh = null) {
+  const today = state.data.tip_of_the_day?.today || "";
+  if (actionsEnabled()) {
+    try {
+      await postAction("/api/action/tip", { op, tip_id: tipId, today });
+      if (op === "complete") showToast("Tip marked complete ✓");
+      else if (op === "skip") showToast("Skipped for today — showing next tip");
+      else if (op === "mute") showToast("Tip muted");
+      else if (op === "mute_all") showToast("Daily tips muted (you can re-enable anytime)");
+      else if (op === "unmute_all") showToast("Daily tips re-enabled ✓");
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      showToast(err.message || "Could not update tip state");
+    }
+    return;
+  }
+  // Offline --snapshot fallback (in-memory for current view)
+  const lt = state.localTipState;
+  if (op === "complete" && tipId && !lt.completed.includes(tipId)) lt.completed.push(tipId);
+  else if (op === "mute" && tipId && !lt.muted.includes(tipId)) lt.muted.push(tipId);
+  else if (op === "skip" && tipId && !lt.skipped.includes(tipId)) lt.skipped.push(tipId);
+  else if (op === "mute_all") lt.mutedAll = true;
+  else if (op === "unmute_all") lt.mutedAll = false;
+  showToast(op === "complete" ? "Tip completed ✓ (offline snapshot)" : "Tip updated (offline snapshot)");
+  if (onRefresh) await onRefresh();
+}
+
 export async function openHistoryDrawer(onRefresh) {
   const drawer = document.getElementById("historyDrawer");
   const listEl = document.getElementById("historyDrawerList");

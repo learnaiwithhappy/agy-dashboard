@@ -71,6 +71,10 @@ export const state = {
   coachShowHandled: false,
   coachShowCovered: false,
   historyQuery: "",
+  sessionQuery: "",
+  sessionTag: "all",
+  expandedTryKey: "",
+  localTipState: { completed: [], muted: [], skipped: [], mutedAll: false },
 
   // Skills faceted view filters
   skillsQuery: "",
