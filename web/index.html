@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY Dashboard v3 — AI Habit Coach &amp; Telemetry</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/components.css" />
+</head>
+<body>
+  <a href="#mainContent" class="skip-link">Skip to main content</a>
+
+  <header class="top-header">
+    <div class="top-header-inner">
+      <div class="brand-cluster">
+        <span class="brand-mark" aria-hidden="true">⚡</span>
+        <div>
+          <div class="brand-title">
+            <span>AGY Dashboard</span>
+            <span class="status-pill status-ok" id="headerLiveBadge"><span class="status-glyph" aria-hidden="true">✓</span> Live</span>
+          </div>
+          <div class="brand-sub">
+            Updated <span id="agoLabel">just now</span> · Active model: <strong id="activeModelTop">—</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-utils" role="toolbar" aria-label="Dashboard controls">
+        <button type="button" class="btn btn-primary" id="refreshBtn" title="Refresh local transcripts and git health now">Refresh</button>
+        <button type="button" class="btn btn-toggle" id="autoRefreshBtn" aria-pressed="true" title="Automatically poll local stats every 30 seconds">Auto 30s: ON</button>
+        <button type="button" class="btn btn-toggle" id="streamSafeBtn" aria-pressed="false" title="Mask local paths, prompt titles, and repo names for screen sharing">Stream-Safe: OFF</button>
+        <button type="button" class="btn" id="glossaryBtn" aria-haspopup="dialog" aria-controls="glossaryDrawer" title="Plain-English AI glossary">Glossary ?</button>
+        <button type="button" class="btn" id="themeBtn" title="Switch between Obsidian Dark and Cool Paper Light themes">Light Theme</button>
+        <button type="button" class="btn btn-toggle" id="proModeBtn" aria-pressed="false" title="Show advanced Repos and MCP &amp; Plugins tabs">Pro Mode: OFF</button>
+      </div>
+    </div>
+
+    <nav class="tab-bar-wrap" aria-label="Primary navigation">
+      <div class="tab-list" role="tablist" aria-label="Dashboard sections" id="mainTabList">
+        <button type="button" role="tab" class="tab-btn" id="tab-home" aria-selected="true" aria-controls="panel-home" data-tab="home" tabindex="0">
+          <span>Home</span>
+          <span class="tab-count" id="pillHome">—</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-usage" aria-selected="false" aria-controls="panel-usage" data-tab="usage" tabindex="-1">
+          <span>Usage</span>
+          <span class="tab-count" id="pillUsage">—</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-coach" aria-selected="false" aria-controls="panel-coach" data-tab="coach" tabindex="-1">
+          <span>Coach</span>
+          <span class="tab-count" id="pillCoach">—</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-skills" aria-selected="false" aria-controls="panel-skills" data-tab="skills" tabindex="-1">
+          <span>Skills</span>
+          <span class="tab-count" id="pillSkills">—</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-repos" aria-selected="false" aria-controls="panel-repos" data-tab="repos" data-pro-tab="true" tabindex="-1" hidden>
+          <span>Repos</span>
+          <span class="pro-tag">Pro</span>
+          <span class="tab-count" id="pillRepos">—</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-mcp" aria-selected="false" aria-controls="panel-mcp" data-tab="mcp" data-pro-tab="true" tabindex="-1" hidden>
+          <span>MCP &amp; Plugins</span>
+          <span class="pro-tag">Pro</span>
+          <span class="tab-count" id="pillMcp">—</span>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="mainContent" class="app-shell">
+    <section role="tabpanel" id="panel-home" aria-labelledby="tab-home" class="tab-panel"></section>
+    <section role="tabpanel" id="panel-usage" aria-labelledby="tab-usage" class="tab-panel" hidden></section>
+    <section role="tabpanel" id="panel-coach" aria-labelledby="tab-coach" class="tab-panel" hidden></section>
+    <section role="tabpanel" id="panel-skills" aria-labelledby="tab-skills" class="tab-panel" hidden></section>
+    <section role="tabpanel" id="panel-repos" aria-labelledby="tab-repos" class="tab-panel" hidden></section>
+    <section role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" class="tab-panel" hidden></section>
+  </main>
+
+  <!-- Skill & Rule Preview Modal -->
+  <div class="overlay-backdrop" id="skillModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="panel-head">
+        <div>
+          <h2 id="modalTitle" class="mono" style="font-size:18px;"></h2>
+          <div id="modalBadges" class="skill-meta-row" style="margin-top:8px;"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn" id="modalStarBtn" aria-pressed="false">☆ Bookmark</button>
+          <button type="button" class="btn" id="modalCloseBtn" aria-label="Close skill details">✕ Close</button>
+        </div>
+      </div>
+
+      <p id="modalDesc" style="margin-top:10px;font-size:14px;color:var(--text);"></p>
+
+      <div style="margin-top:16px;">
+        <div class="facet-heading">How to trigger in Antigravity</div>
+        <div class="session-callout">
+          <code id="modalTriggerText" style="border:none;background:transparent;font-size:13px;padding:0;word-break:break-all;"></code>
+          <button type="button" class="btn btn-primary btn-sm" id="modalCopyTriggerBtn">Copy Prompt</button>
+        </div>
+      </div>
+
+      <div id="modalHeadingsSection" style="margin-top:16px;">
+        <div class="facet-heading">Topics covered</div>
+        <div id="modalHeadingsList" class="skill-meta-row"></div>
+      </div>
+
+      <div style="margin-top:16px;">
+        <div class="facet-heading">SKILL.md preview</div>
+        <pre class="code-preview" id="modalPreviewBox" style="max-height:240px;margin:0;"></pre>
+      </div>
+
+      <div style="margin-top:16px;">
+        <div class="facet-heading">Local file path</div>
+        <div class="session-callout">
+          <span class="mono" id="modalPathText" style="font-size:12px;color:var(--text-muted);word-break:break-all;"></span>
+          <button type="button" class="btn btn-sm" id="modalCopyPathBtn">Copy Path</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Beginner Plain-English Glossary Drawer -->
+  <div class="drawer-backdrop" id="glossaryDrawer" hidden>
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="glossaryTitle">
+      <div class="panel-head">
+        <div>
+          <h2 id="glossaryTitle" style="font-size:18px;">Plain-English AI Glossary</h2>
+          <p class="so-what" style="margin-bottom:0;">Quick translations for every gauge and term in AGY Dashboard.</p>
+        </div>
+        <button type="button" class="btn btn-sm" id="glossaryCloseBtn" aria-label="Close glossary">✕ Close</button>
+      </div>
+      <div id="glossaryList" class="stack-sm"></div>
+    </aside>
+  </div>
+
+  <!-- Floating ⓘ Metric Tooltip -->
+  <div class="tooltip-pop" id="metricTooltip" role="tooltip" hidden></div>
+
+  <!-- Live Toast -->
+  <div class="toast-live" id="toastBox" role="status" aria-live="polite"></div>
+
+  <!-- Server Payload Bootstrap (CSP-safe non-executable JSON script block) -->
+  <script id="agy-initial-data" type="application/json">__DATA_JSON__</script>
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

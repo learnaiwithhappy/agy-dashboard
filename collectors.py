@@ -27,6 +27,7 @@ PLUGINS_DIR = GEMINI_DIR / "config" / "plugins"
 KNOWLEDGE_DIR = HOME / "knowledge"
 QUOTA_CONFIG_PATH = KNOWLEDGE_DIR / "scripts" / "quota_budget_config.json"
 GEMINI_MD_PATH = GEMINI_DIR / "config" / "GEMINI.md"  # read-only, never returned in payload
+AGY_STATE_DIR = HOME / ".agy-dashboard"
 COACH_LOOKBACK_DAYS = 14
 
 TIER_WEIGHTS = {
@@ -356,6 +357,9 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             s_skills_loaded: set[str] = set()
             ctx_peak = 0
             compacted = False
+            compactions: list[dict[str, Any]] = []
+            pending_compact: dict[str, Any] | None = None
+            human_prompts = 0
 
             try:
                 with tp.open("r", encoding="utf-8", errors="ignore") as f:
@@ -375,8 +379,17 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                                 s_last_dt = dt
 
                         stype = obj.get("type", "")
+                        if stype == "CHECKPOINT":
+                            compacted = True
+                            pending_compact = {"at": dt, "before": last_turn_ctx}
+                            continue
+
                         if stype == "USER_INPUT":
-                            req = extract_user_request(str(obj.get("content", "") or ""))
+                            raw_content = str(obj.get("content", "") or "")
+                            is_human_req = "<USER_REQUEST>" in raw_content
+                            if is_human_req:
+                                human_prompts += 1
+                            req = extract_user_request(raw_content)
                             if req.startswith("/compact"):
                                 compacted = True
                             elif req:
@@ -413,6 +426,22 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                             ctx_peak = max(ctx_peak, last_turn_ctx)
                             last_turn_fresh = in_t
                             last_turn_cache = cache_t
+                            if pending_compact is not None:
+                                before_tok = int(pending_compact.get("before") or 0)
+                                saved_pct = (
+                                    round(((before_tok - last_turn_ctx) / before_tok) * 100.0, 1)
+                                    if before_tok > 0 and before_tok > last_turn_ctx
+                                    else 0.0
+                                )
+                                pat = pending_compact.get("at") or dt
+                                compactions.append({
+                                    "at": pat.astimezone().strftime("%I:%M %p").lstrip("0") if pat else "",
+                                    "at_iso": pat.isoformat() if pat else "",
+                                    "before": before_tok,
+                                    "after": last_turn_ctx,
+                                    "saved_pct": saved_pct,
+                                })
+                                pending_compact = None
                         else:
                             in_t = 0
                             cache_t = 0
@@ -533,6 +562,10 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                     "streak": max_consec_tool[1],
                 })
 
+            pending_at_str = ""
+            if pending_compact is not None and pending_compact.get("at"):
+                pending_at_str = pending_compact["at"].astimezone().strftime("%I:%M %p").lstrip("0")
+
             sessions.append({
                 "id": cdir.name[:8],
                 "title": title,
@@ -540,6 +573,8 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                 "active": is_active,
                 "age_mins": age_mins,
                 "updated_at": (s_last_dt or now_utc).astimezone().strftime("%Y-%m-%d %H:%M"),
+                "last_event_ts": (s_last_dt or datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc)).timestamp(),
+                "human_prompts": human_prompts,
                 "primary_model": primary_model,
                 "tier": map_model_to_tier(primary_model),
                 "turns": s_turns,
@@ -552,6 +587,11 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                 "last_turn_ctx": last_turn_ctx,
                 "last_turn_fresh": last_turn_fresh,
                 "last_turn_cache": last_turn_cache,
+                "ctx_state": "compacted_pending" if pending_compact is not None else "measured",
+                "compacted_at": pending_at_str,
+                "compacted_before": int(pending_compact.get("before") or 0) if pending_compact is not None else 0,
+                "last_compaction": compactions[-1] if compactions else None,
+                "compactions_count": len(compactions),
                 "coach": model_coach,
                 "had_7d": had_7d,
                 "in_coach_window": bool(s_last_dt and s_last_dt >= cutoff_coach),
@@ -567,6 +607,9 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                 },
             })
 
+    # Order sessions by latest event timestamp (preferring human conversations when tied)
+    sessions.sort(key=lambda s: (s["last_event_ts"], 1 if s["human_prompts"] > 0 else 0), reverse=True)
+
     for k in windows:
         windows[k]["credits"] = round(windows[k]["credits"], 2)
 
@@ -581,15 +624,35 @@ def collect_transcript_telemetry() -> dict[str, Any]:
         model_list.append(m)
     model_list.sort(key=lambda x: x["credits"], reverse=True)
 
-    # Context /compact meter from most recent session
+    # Context /compact meter from latest session that has human prompts (fallback to sessions[0])
     active_ctx = None
     if sessions:
-        top_s = sessions[0]
+        human_sessions = [s for s in sessions if s["human_prompts"] > 0]
+        top_s = (
+            max(human_sessions, key=lambda s: s["last_event_ts"])
+            if human_sessions
+            else sessions[0]
+        )
         ctx_tok = top_s["last_turn_ctx"]
         # Soft practical threshold where /compact pays off strongly (~120K-150K)
         soft_limit = 150_000
         pct = min(100.0, round((ctx_tok / soft_limit) * 100.0, 1)) if soft_limit else 0.0
-        status = "critical" if ctx_tok >= 120_000 else ("warn" if ctx_tok >= 65_000 else "healthy")
+        state = top_s["ctx_state"]
+        if state == "compacted_pending":
+            status = "healthy"
+            at_lbl = f" at {top_s['compacted_at']}" if top_s["compacted_at"] else ""
+            advice = f"Compacted{at_lbl} — new whiteboard size will appear after your next message."
+        else:
+            status = "critical" if ctx_tok >= 127_500 else ("warn" if ctx_tok >= 105_000 else "healthy")
+            advice = (
+                "Run /compact now — whiteboard is past 85% and inflating every turn."
+                if status == "critical"
+                else (
+                    "Approaching 70%+ — consider /compact after your current step."
+                    if status == "warn"
+                    else "Plenty of room on the whiteboard before /compact is needed."
+                )
+            )
         active_ctx = {
             "session_id": top_s["id"],
             "title": top_s["title"],
@@ -599,15 +662,12 @@ def collect_transcript_telemetry() -> dict[str, Any]:
             "soft_limit": soft_limit,
             "pct": pct,
             "status": status,
-            "advice": (
-                "Run /compact now — context is heavy and inflating every turn."
-                if status == "critical"
-                else (
-                    "Getting warm — consider /compact after your current step."
-                    if status == "warn"
-                    else "Lean & fast — plenty of headroom before /compact is needed."
-                )
-            ),
+            "state": state,
+            "compacted_at": top_s["compacted_at"],
+            "compacted_before": top_s["compacted_before"],
+            "last_compaction": top_s["last_compaction"],
+            "compactions_count": top_s["compactions_count"],
+            "advice": advice,
         }
 
     total_potential_savings = round(
@@ -684,7 +744,28 @@ def parse_skill_md(path: Path) -> tuple[dict[str, str], str]:
     return meta, body
 
 
-def categorize_skill(name: str, desc: str, plugin: str = "") -> str:
+def load_skill_category_overrides() -> dict[str, str]:
+    override_path = AGY_STATE_DIR / "skill_categories.json"
+    if not override_path.exists():
+        return {}
+    try:
+        raw = json.loads(override_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(raw, dict):
+            return {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in raw.items()
+                if str(k).strip() and isinstance(v, str) and str(v).strip()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def categorize_skill(name: str, desc: str, plugin: str = "", slug: str = "", overrides: dict[str, str] | None = None) -> str:
+    if overrides:
+        key = (slug or name).lower()
+        if key in overrides:
+            return overrides[key]
     hay = f"{name} {desc} {plugin}".lower()
     for cat, kws in CATEGORY_RULES:
         if any(kw in hay for kw in kws):
@@ -693,6 +774,7 @@ def categorize_skill(name: str, desc: str, plugin: str = "") -> str:
 
 
 def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    cat_overrides = load_skill_category_overrides()
     sources = [
         ("Personal", 1, GEMINI_DIR / "config" / "skills", "flat"),
         ("Plugin", 2, PLUGINS_DIR, "plugin"),
@@ -750,6 +832,7 @@ def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any
                 preview = preview[:850].rsplit(" ", 1)[0] + "..."
 
             uinfo = skill_usage.get(slug, {"count": 0, "last_used": ""})
+            used_cnt = int(uinfo.get("count") or 0)
             rec = {
                 "id": folder,
                 "name": name,
@@ -757,13 +840,14 @@ def collect_skills(skill_usage: dict[str, dict[str, Any]]) -> list[dict[str, Any
                 "source": src_label,
                 "plugin": plugin_name,
                 "priority": prio,
-                "recommended": src_label in ("Personal", "Plugin", "Curated CLI") or uinfo["count"] > 0,
-                "category": categorize_skill(name, desc, plugin_name),
+                "status": "used" if used_cnt > 0 else "unused",
+                "recommended": src_label in ("Personal", "Plugin", "Curated CLI") or used_cnt > 0,
+                "category": categorize_skill(name, desc, plugin_name, slug=slug, overrides=cat_overrides),
                 "headings": headings,
                 "preview": preview,
                 "path": str(md_path).replace("\\", "/"),
                 "path_masked": mask_home(str(md_path)),
-                "used_count": uinfo["count"],
+                "used_count": used_cnt,
                 "last_used": uinfo["last_used"],
             }
             if slug not in by_id:

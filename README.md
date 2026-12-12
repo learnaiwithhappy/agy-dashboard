@@ -1,45 +1,65 @@
-# AGY Dashboard
+# AGY Dashboard v3
 
-A lightweight, **zero-dependency** local web dashboard for **Antigravity CLI (AGY)**. Monitor your rolling quota, inspect real token usage (fresh input vs. prompt cache hits vs. output), get per-session model efficiency recommendations, explore all installed skills, and check workspace Git health — all from `http://127.0.0.1:8765/`.
+A lightweight, **zero-dependency** local web dashboard and AI habit coach for **Antigravity CLI (AGY)**. Monitor rolling Gemini & Claude quota pools, keep your active chat whiteboard lean with `/compact` tracking, turn repeat friction into permanent rules or skills, and explore your entire installed skill library — all locally at `http://127.0.0.1:8765/`.
 
-Built with Python 3 standard library only (`http.server`, `json`, `pathlib`). Nothing leaves your machine.
+Built with Python 3 standard library (`http.server`, `json`, `pathlib`) + plain HTML, CSS tokens, and native ES modules. Nothing leaves your machine.
 
 ---
 
-## What It Shows
+## Screenshots (Stream-Safe Mode)
 
-1. **Overview & Usage**
-   * **Rolling 5-Hour, 24-Hour & 7-Day Quota Gauges** computed directly from local Antigravity transcripts.
-   * **Active Context & `/compact` Meter** showing your latest turn's total context size (`fresh + cache_read` tokens) with green/amber/red `/compact` guidance.
-   * **7-Day Daily Spend Chart** & **Model Split** (Argon/Neon, Carbon, Hydrogen, Claude/GPT) with estimated credit savings.
-   * **Top Tools & Loop Detector** showing your most-called tools and flagging sessions with 6+ consecutive calls to the same tool.
-2. **Recent Tasks & Efficiency Coach**
-   * Last **15 sessions** auto-parsed from `~/.gemini/antigravity-cli/brain/*/transcript*.jsonl`.
-   * Real token breakdown bar per session (**Fresh Input**, **Cache Read + Cache Hit %**, **Output**).
-   * **Model Efficiency Coach** suggesting when a lighter model (`Carbon 0.25x`, `Hydrogen 0.08x`) or a separate quota pool (`Claude`) would save credits.
-   * **🧠 Coach Playbook** — rules and skills worth adding, worked out from your last 14 days of sessions (see below).
-   * **`💡 Try:` skill chips** on each session showing installed skills that matched the work but were never loaded.
-3. **Skills Explorer & Skill Analytics**
-   * Searchable, filterable browser across all installed skills (`Personal`, `Plugins`, `Curated CLI`, and `Community Pack`).
-   * **Skill Usage Analytics** tracking which skills were actually loaded in your recent sessions (`Used X×`) vs. unused skills.
-   * 1-click copy `/skill-name` triggers, bookmarks, `SKILL.md` preview modal, and a collapsible **Core 10 Slash Commands** cheat sheet.
-4. **MCP, Plugins & Git Health**
-   * **Workspace Git & Sync Health** scanning local repositories (`~/knowledge`, `~/source/repos`, `~/repos`, `~/projects`) for uncommitted or unpushed changes.
-   * **Sanitized MCP & Plugins Inventory** (reads server names, enabled state, and transport type only — **never reads API keys, tokens, headers, or env secrets**).
-5. **Stream-Safe Mode & Live Auto-Refresh**
-   * **1-Click `🎥 Stream-Safe` Toggle** masks local home paths (`~`), redacts raw session prompts, and anonymizes repo names when recording videos or screen-sharing.
-   * **Auto-Refresh (30s)** toggle + manual **Refresh** button + dark/light mode.
+| Home (Focus Cards + Live `/compact` Meter) | Usage (Rolling Pools + Token Mix) |
+|---|---|
+| ![Home tab](./docs/screenshots/home.png) | ![Usage tab](./docs/screenshots/usage.png) |
+
+| Coach Playbook & Slash Cheat Sheet | Skills Faceted Library |
+|---|---|
+| ![Coach tab](./docs/screenshots/coach.png) | ![Skills tab](./docs/screenshots/skills.png) |
+
+---
+
+## v3 Tab Tour (Beginner-First + Pro Mode)
+
+Every widget answers three plain-English questions: *What does this mean for me? · Is it good or bad? · What do I do next?*
+
+1. **Home (Focus Cards Layout)**
+   * **1-Line Plain-English Status Banner** summarizing fuel health, whiteboard headroom, and open habit upgrades.
+   * **Do This Next (Top 3 Coaching Cards)** surfacing highest-leverage rules, underused skills, or efficiency tweaks from your last 14 days of transcripts.
+   * **5-Hour Burst, 7-Day Dual-Pool & Chat Whiteboard Meters** with permanent `70%` and `85%` threshold ticks and live `/compact` `CHECKPOINT` tracking (`Compacted · Measuring` → `Last /compact saved N%`).
+   * **Recent Sessions at a Glance** showing model tier fit and matching skills to try.
+2. **Usage**
+   * **Rolling 5-Hour, 24-Hour & 7-Day Quota Gauges** with `ⓘ` plain-English tooltips.
+   * **7-Day Daily Credit Spend Chart** & **Model Split / Dual-Pool Balance** (`Argon 1.00x`, `Carbon 0.25x`, `Hydrogen 0.08x`, and separate `Claude / GPT` pool).
+   * **7-Day Token Mix & Cache Hit %** (`Fresh Input` vs. `Cache Read` vs. `Output`).
+   * **Top Tools & Loop Detector** flagging sessions with 6+ consecutive identical tool calls.
+3. **Coach**
+   * **Coach Playbook** scanning local transcripts (zero AI calls, zero token cost) for repeated corrections, shell error signatures, underused skills, starter `SKILL.md` ideas, and un-compacted context bloat.
+   * **Recent Sessions Breakdown** + **Logged Milestone Credit History** + sticky **Slash Command Cheat Sheet** right rail.
+4. **Skills**
+   * **260px Left Facet Sidebar with Live Counts** across **Status** (`My Stack`, `Used`, `Unused`, `Bookmarked`), **Source** (`Personal`, `Plugin`, `Curated CLI`, `Community Pack`), and **Category** (with optional `~/.agy-dashboard/skill_categories.json` overrides).
+   * Responsive 3-column skill card grid with 1-click prompt copy, bookmarks, and a full `SKILL.md` preview modal.
+5. **Pro Mode Toggle (`Repos` & `MCP & Plugins`)**
+   * Toggle **Pro Mode: ON** in the top bar (persisted in `localStorage`, off by default for beginners) to unlock:
+     * **Repos**: Multi-repo Git branch, uncommitted dirty count, and ahead/behind sync health across `~/knowledge` and `~/source/repos`.
+     * **MCP & Plugins**: Sanitized MCP server transport inventory and installed plugin skill bundles (secrets, env vars, headers, and args are never read).
+
+---
+
+## Color-Blind Safe & Keyboard Accessible (`DESIGN.md`)
+
+* **WCAG 1.4.1 Color-Vision-Deficiency (CVD) Guardrails**: Electric Indigo (`#6366F1`) is reserved strictly for interactive buttons, links, and active tab underlines. Health statuses combine luminance-separated hues, distinct geometric icons (`✓` Cyan-Teal `#2DD4BF`, `▲` Bright Gold `#FACC15`, `◆` Vermilion-Rose `#FB7185`), explicit wording, and `70%` / `85%` positional gauge ticks (with diagonal striping above `85%`).
+* **Full Keyboard Navigation**: Arrow-key `tablist` navigation, `Escape`-closable **Plain-English AI Glossary** drawer and skill modal, `/` shortcut to search skills, and `prefers-reduced-motion` support in both Dark (*Obsidian Focus*) and Light (*Cool Paper*) themes.
 
 ---
 
 ## Quick Start
 
 ### Windows
-Double-click `launch.bat`, or run:
+Double-click `launch.bat`, or run with your real Python 3 interpreter:
 ```powershell
 git clone https://github.com/learnaiwithhappy/agy-dashboard.git
 cd agy-dashboard
-py agy_dashboard.py --serve --open
+& "$env:LOCALAPPDATA\Python\bin\python.exe" agy_dashboard.py --serve --open
 ```
 
 ### macOS / Linux
@@ -51,37 +71,25 @@ cd agy-dashboard
 
 Then open **http://127.0.0.1:8765/** in your browser.
 
----
-
-## Coach Playbook (Rules & Skills Coach)
-
-The Playbook reads your recent sessions with simple local pattern-matching (no AI calls, no extra tokens) and suggests:
-
-| Card | What triggers it |
-|---|---|
-| **📜 Rule — Corrections** | You corrected the agent about the same kind of thing (e.g. "it didn't render") 2+ times across 2+ sessions |
-| **📜 Rule — Retries** | The same shell error type (sandbox permission, Python alias, missing command, traceback, git identity…) shows up 3+ times across 2+ sessions |
-| **📜 Rule — Loops** | One tool was called many times in a row in 2+ sessions |
-| **🧭 Underused Skill** | You worked on a topic (containers, git, video, research…) in 2+ sessions without loading a skill, and a matching skill is already installed |
-| **✨ New Skill** | The same topic came up in 3+ sessions and no installed skill covers it, so you get a starter `SKILL.md` |
-| **⚡ Efficiency** | Sessions went past 150K context without `/compact`, or used a heavier model than they needed |
-
-Each card has **📋 Copy AGY Prompt** (paste it into AGY and it reviews the rule, then saves it with `/learn` or creates the skill), **📝 Copy Markdown** (the raw rule or `SKILL.md` text), and **✓ Applied / ✕ Dismiss** buttons (saved in your browser's `localStorage`).
-
-Rules that already appear in `~/.gemini/config/GEMINI.md` are hidden automatically. The file is only **read**, never written, and its contents never leave the server process.
+To export a standalone single-file offline HTML bundle (with all CSS and JS inlined):
+```bash
+python3 agy_dashboard.py --snapshot
+```
 
 ---
 
 ## Privacy & Security
-* **100% Local:** Binds strictly to `127.0.0.1` (loopback only). Zero telemetry, zero external network requests.
-* **Zero Secrets Read:** Never opens `.mcp_secrets.json` and strips all `env`, `headers`, and `args` values when reading `mcp_config.json`.
-* **Read-Only Coach:** The Coach Playbook never edits your config. `GEMINI.md` is only checked for overlapping keywords. Quoted corrections are cut to 160 characters and have home paths masked.
-* **Stream-Safe Mode:** Toggle `🎥 Stream-Safe: ON` in the top bar before recording or presenting. It also hides correction quotes and session IDs in Coach cards.
+* **100% Local & CSP-Hardened:** Binds strictly to `127.0.0.1` with `Content-Security-Policy: default-src 'self'`, `X-Content-Type-Options: nosniff`, and path-traversal-safe `/static/*` extension allowlisting (`.css`, `.js`, `.svg`).
+* **Zero Secrets Read:** Never opens `.mcp_secrets.json` and ignores all `env`, `headers`, and `args` values when reading `mcp_config.json`.
+* **Read-Only Telemetry & Coach (Phase 1):** `GEMINI.md` is checked read-only in memory for already-covered rules and never returned in the JSON payload.
+* **Stream-Safe Mode:** Toggle `Stream-Safe: ON` in the top header before recording or screen-sharing to mask local paths, prompt titles, correction quotes, and repository names.
 
 ---
 
 ## Documentation
 * [Docs Index](./docs/index.md)
+* [Design System (`DESIGN.md`)](./DESIGN.md)
+* [v3 Roadmap](./docs/roadmap.md)
 
 ## License
 MIT — see [LICENSE](./LICENSE).

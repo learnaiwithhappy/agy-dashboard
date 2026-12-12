@@ -1,0 +1,344 @@
+// AGY Dashboard v3 — Home Tab (Layout B: Focus Cards — 2-Column Action-First Split)
+
+import { state, getOpenPlaybookCards, toggleCoachCardState } from "./state.js";
+import {
+  esc,
+  fmtK,
+  fmtNum,
+  fmtAge,
+  maskSessionTitle,
+  renderStatusPill,
+  renderTickMeter,
+  renderInfoBtn,
+  copyToClipboard,
+  showToast,
+} from "./util.js";
+import { activateTab, openSkillModalBySlug } from "./ui.js";
+
+function buildHeadline(w5, ctx, openCards) {
+  if (ctx && ctx.state !== "compacted_pending" && ctx.status === "critical") {
+    return {
+      status: "critical",
+      pill: "◆ Compact needed",
+      title: `Your chat whiteboard is ${ctx.pct}% full (${fmtK(ctx.context_tokens)} tokens).`,
+      sub: "Run /compact in Antigravity before your next big prompt so every turn stays fast and light.",
+    };
+  }
+  if (w5 && w5.status === "critical") {
+    return {
+      status: "critical",
+      pill: `◆ 5h Fuel ${w5.pct}%`,
+      title: "Your 5-hour Gemini burst tank is above 85%.",
+      sub: "Switch pure-code work to Claude Sonnet (separate quota pool) or Gemini 4 Carbon (4× lighter).",
+    };
+  }
+  if (w5 && w5.status === "warn") {
+    return {
+      status: "warn",
+      pill: `▲ 5h Fuel ${w5.pct}%`,
+      title: "5-hour Gemini burst fuel crossed 70% — good time to pace model tiers.",
+      sub: `You still have ${w5.remaining.toFixed(1)} cr left in this 5-hour window, plus your separate Claude pool.`,
+    };
+  }
+  if (openCards.length > 0) {
+    return {
+      status: "healthy",
+      pill: "✓ Fuel healthy",
+      title: `Fuel & whiteboard look healthy — ${openCards.length} habit upgrade${openCards.length === 1 ? "" : "s"} ready to review.`,
+      sub: "Start with the top coaching card below to save tokens and prevent repeat friction.",
+    };
+  }
+  return {
+    status: "healthy",
+    pill: "✓ All clear",
+    title: "Plenty of subscription fuel and zero recurring friction alerts.",
+    sub: "Keep building — your context hygiene and model tier routing look sharp.",
+  };
+}
+
+function kindLabel(kind) {
+  if (kind === "rule") return "Rule Upgrade";
+  if (kind === "underused_skill") return "Installed Skill";
+  if (kind === "new_skill") return "Starter Skill";
+  return "Efficiency Habit";
+}
+
+function impactPill(impact) {
+  if (impact === "high") return renderStatusPill("crit", "High impact");
+  if (impact === "med") return renderStatusPill("warn", "Medium impact");
+  return renderStatusPill("ok", "Quick win");
+}
+
+function renderWhiteboardCard(ctx) {
+  if (!ctx) {
+    return `
+      <div class="card-panel card-panel-sm">
+        <div class="panel-head">
+          <div class="panel-title-row">
+            <h3 class="panel-title">Chat Whiteboard</h3>
+            ${renderInfoBtn("whiteboard_ctx")}
+          </div>
+          ${renderStatusPill("ok", "Idle")}
+        </div>
+        <p class="meter-caption">No recent conversation context measured yet.</p>
+      </div>
+    `;
+  }
+
+  const isPending = ctx.state === "compacted_pending";
+  const pill = isPending
+    ? renderStatusPill("ok", "Compacted · Measuring")
+    : ctx.status === "critical"
+    ? renderStatusPill("crit", `Critical ${ctx.pct}%`)
+    : ctx.status === "warn"
+    ? renderStatusPill("warn", `Warm ${ctx.pct}%`)
+    : renderStatusPill("ok", "Plenty of room");
+
+  let compactionNote = "";
+  if (isPending) {
+    const atTxt = ctx.compacted_at ? ` at ${esc(ctx.compacted_at)}` : "";
+    compactionNote = `
+      <div class="session-callout" style="margin-top:8px;border-color:var(--ok-border);background:var(--ok-soft);">
+        <span><strong>✓ Compacted${atTxt}:</strong> ${fmtK(ctx.compacted_before || ctx.context_tokens)} → new size measured after your next message.</span>
+      </div>
+    `;
+  } else if (ctx.last_compaction && ctx.last_compaction.saved_pct > 0) {
+    compactionNote = `
+      <div class="meter-caption" style="margin-top:4px;color:var(--ok);font-weight:500;">
+        ✓ Last <code>/compact</code> saved ${ctx.last_compaction.saved_pct}% (${fmtK(ctx.last_compaction.before)} → ${fmtK(ctx.last_compaction.after)})
+      </div>
+    `;
+  }
+
+  const displayPct = isPending ? 25 : ctx.pct;
+
+  return `
+    <div class="card-panel card-panel-sm">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <h3 class="panel-title">Chat Whiteboard</h3>
+          ${renderInfoBtn("whiteboard_ctx")}
+        </div>
+        ${pill}
+      </div>
+      <p class="so-what" style="margin-bottom:10px;">How full your active chat memory is before <code>/compact</code> pays off.</p>
+      <div class="meter-block">
+        <div class="meter-figure">
+          <span class="meter-big">${fmtK(ctx.context_tokens)} <span class="meter-unit">/ ${fmtK(ctx.soft_limit)} soft limit</span></span>
+          <span class="meter-unit">${fmtK(ctx.fresh_tokens)} fresh + ${fmtK(ctx.cache_tokens)} cache</span>
+        </div>
+        ${renderTickMeter(displayPct, isPending ? "ok" : ctx.status)}
+        <div class="meter-caption">${esc(ctx.advice)}</div>
+        ${compactionNote}
+      </div>
+      <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span class="meter-unit mono">Session ${esc(ctx.session_id)}</span>
+        <button type="button" class="btn btn-sm" data-copy-cmd="/compact">Copy /compact</button>
+      </div>
+    </div>
+  `;
+}
+
+export function renderHome(onStateChange) {
+  const root = document.getElementById("panel-home");
+  if (!root) return;
+
+  const windows = state.data.windows || [];
+  const w5 = windows.find((w) => w.key === "5h") || { used: 0, limit: 22.03, remaining: 22.03, pct: 0, turns: 0, status: "healthy" };
+  const w7 = windows.find((w) => w.key === "7d") || { used: 0, limit: 634.4, remaining: 634.4, pct: 0, turns: 0, status: "healthy" };
+  const ctx = state.data.active_ctx;
+  const openCards = getOpenPlaybookCards();
+  const topActions = openCards.slice(0, 3);
+  const recentSessions = (state.data.sessions || []).slice(0, 3);
+
+  const claudeModels = (state.data.model_breakdown || []).filter((m) => m.tier === "Claude / GPT Pool");
+  const claudeTurns7d = claudeModels.reduce((acc, m) => acc + Number(m.turns || 0), 0);
+
+  const hero = buildHeadline(w5, ctx, openCards);
+
+  const actionsHtml = topActions.length
+    ? topActions
+        .map(
+          (c) => `
+          <article class="action-card" data-card-id="${esc(c.id)}">
+            <div class="action-head">
+              <div>
+                <div style="margin-bottom:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <span class="tag-chip">${esc(kindLabel(c.kind))}</span>
+                  ${impactPill(c.impact)}
+                </div>
+                <div class="action-title">${esc(c.title)}</div>
+              </div>
+            </div>
+            <p class="action-why">${esc(c.why)}</p>
+            <div class="action-foot">
+              <button type="button" class="btn btn-primary btn-sm" data-home-copy="${esc(c.id)}">Copy AGY Prompt</button>
+              ${c.skill_slug ? `<button type="button" class="btn btn-sm" data-home-skill="${esc(c.skill_slug)}">Preview Skill</button>` : ""}
+              <button type="button" class="btn btn-sm" disabled title="1-click local Apply with backup & undo arrives in v3.1">Apply (v3.1)</button>
+              <button type="button" class="btn btn-sm" data-home-done="${esc(c.id)}">✓ Done</button>
+            </div>
+          </article>
+        `
+        )
+        .join("")
+    : `
+      <div class="action-card">
+        <div class="action-head">
+          <div class="action-title">No urgent habit fixes right now</div>
+          ${renderStatusPill("ok", "Clean 14-day scan")}
+        </div>
+        <p class="action-why">Your recent sessions didn't trigger repeated retry loops, un-compacted 150K+ bloat, or uncovered error rules. Explore your installed Skills library to try a new workflow.</p>
+        <div class="action-foot">
+          <button type="button" class="btn btn-primary btn-sm" data-goto-tab="skills">Explore Skills</button>
+        </div>
+      </div>
+    `;
+
+  const sessionsHtml = recentSessions.length
+    ? recentSessions
+        .map((s, idx) => {
+          const hasSavings = Number(s.coach?.savings_cr || 0) > 0;
+          const pill = hasSavings
+            ? renderStatusPill("warn", `Save ~${s.coach.savings_cr.toFixed(2)} cr`)
+            : renderStatusPill("ok", "Well-matched model");
+          return `
+            <div class="session-row ${s.active ? "is-live" : ""}">
+              <div class="session-head">
+                <div>
+                  <div class="session-title">${esc(maskSessionTitle(s, idx))}</div>
+                  <div class="session-meta">
+                    <span>${esc(fmtAge(s))}</span>
+                    <span>Model: <strong>${esc(s.primary_model)}</strong></span>
+                    <span>${fmtNum(s.turns)} turns · ${s.credits.toFixed(2)} cr</span>
+                    <span>Cache hit ${s.cache_hit_pct}%</span>
+                  </div>
+                </div>
+                ${pill}
+              </div>
+              <div class="meter-caption">
+                <strong>Coach:</strong> ${esc(s.coach?.recommended || "")} — ${esc(s.coach?.reason || "")}
+              </div>
+              ${
+                s.skill_hints && s.skill_hints.length
+                  ? `<div class="try-row"><span>Matching skills to try:</span>${s.skill_hints
+                      .map((h) => `<button type="button" class="try-chip" data-home-skill="${esc(h.slug)}">/${esc(h.slug)}</button>`)
+                      .join("")}</div>`
+                  : ""
+              }
+            </div>
+          `;
+        })
+        .join("")
+    : `<p class="meter-caption">No recent Antigravity sessions recorded yet.</p>`;
+
+  const w5StatusLabel =
+    w5.status === "critical" ? `Critical ${w5.pct}%` : w5.status === "warn" ? `Pacing ${w5.pct}%` : `Plenty of room · ${w5.pct}%`;
+  const w7StatusLabel =
+    w7.status === "critical" ? `Critical ${w7.pct}%` : w7.status === "warn" ? `Halfway+ ${w7.pct}%` : `Healthy · ${w7.pct}%`;
+
+  root.innerHTML = `
+    <div class="hero-banner">
+      <div>
+        <div class="hero-headline">${esc(hero.title)}</div>
+        <div class="hero-sub">${esc(hero.sub)}</div>
+      </div>
+      ${renderStatusPill(hero.status, hero.pill.replace(/^[✓▲◆]\s*/, ""))}
+    </div>
+
+    <div class="split-focus">
+      <!-- Primary 65% Action & Story Column -->
+      <div class="stack-md">
+        <div class="card-panel">
+          <div class="panel-head">
+            <div class="panel-title-row">
+              <h2 class="panel-title">Do This Next</h2>
+              ${renderInfoBtn("do_this_next")}
+            </div>
+            <button type="button" class="btn btn-sm" data-goto-tab="coach">All ${openCards.length} Coach tips →</button>
+          </div>
+          <p class="so-what">Highest-leverage habit tweaks from your last ${state.data.coach_lookback_days || 14} days — paste into AGY to save credits and retries.</p>
+          <div class="stack-sm">${actionsHtml}</div>
+        </div>
+
+        <div class="card-panel">
+          <div class="panel-head">
+            <div class="panel-title-row">
+              <h2 class="panel-title">Recent Sessions at a Glance</h2>
+            </div>
+            <button type="button" class="btn btn-sm" data-goto-tab="coach">Full breakdown →</button>
+          </div>
+          <p class="so-what">Did your latest chats pick the right model tier and load helpful skills?</p>
+          <div class="stack-sm">${sessionsHtml}</div>
+        </div>
+      </div>
+
+      <!-- Sticky 35% Fuel & Whiteboard HUD Rail -->
+      <aside class="rail-sticky" aria-label="Subscription fuel and chat whiteboard meters">
+        <div class="card-panel card-panel-sm">
+          <div class="panel-head">
+            <div class="panel-title-row">
+              <h3 class="panel-title">5-Hour Burst Fuel</h3>
+              ${renderInfoBtn("burst_5h")}
+            </div>
+            ${renderStatusPill(w5.status, w5StatusLabel)}
+          </div>
+          <p class="so-what" style="margin-bottom:10px;">Short-term Gemini sprint tank. Resets continuously as turns age past 5 hours.</p>
+          <div class="meter-block">
+            <div class="meter-figure">
+              <span class="meter-big">${w5.used.toFixed(2)} <span class="meter-unit">/ ${w5.limit.toFixed(1)} cr</span></span>
+              <span class="meter-unit">${w5.remaining.toFixed(2)} cr left</span>
+            </div>
+            ${renderTickMeter(w5.pct, w5.status)}
+            <div class="meter-caption">${fmtNum(w5.turns)} turns (${fmtK(w5.tokens)} tok) in the last 5h.</div>
+          </div>
+        </div>
+
+        <div class="card-panel card-panel-sm">
+          <div class="panel-head">
+            <div class="panel-title-row">
+              <h3 class="panel-title">7-Day Weekly Pools</h3>
+              ${renderInfoBtn("weekly_7d")}
+            </div>
+            ${renderStatusPill(w7.status, w7StatusLabel)}
+          </div>
+          <p class="so-what" style="margin-bottom:10px;">Gemini weekly marathon tank + separate Claude/GPT activity.</p>
+          <div class="meter-block">
+            <div class="meter-figure">
+              <span class="meter-big">${w7.used.toFixed(1)} <span class="meter-unit">/ ${w7.limit.toFixed(0)} cr</span></span>
+              <span class="meter-unit">${w7.remaining.toFixed(1)} cr left</span>
+            </div>
+            ${renderTickMeter(w7.pct, w7.status)}
+            <div class="meter-caption">
+              Gemini pool: ${fmtNum(w7.turns)} turns · Separate Claude/GPT pool: <strong>${fmtNum(claudeTurns7d)} turns</strong> (0 Gemini cr).
+            </div>
+          </div>
+        </div>
+
+        ${renderWhiteboardCard(ctx)}
+      </aside>
+    </div>
+  `;
+
+  root.querySelectorAll("[data-goto-tab]").forEach((btn) => {
+    btn.onclick = () => activateTab(btn.dataset.gotoTab, true);
+  });
+  root.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
+    btn.onclick = () => copyToClipboard(btn.dataset.copyCmd, `Copied ${btn.dataset.copyCmd}`);
+  });
+  root.querySelectorAll("[data-home-skill]").forEach((btn) => {
+    btn.onclick = () => openSkillModalBySlug(btn.dataset.homeSkill);
+  });
+  root.querySelectorAll("[data-home-copy]").forEach((btn) => {
+    btn.onclick = () => {
+      const card = (state.data.coach_playbook || []).find((c) => c.id === btn.dataset.homeCopy);
+      if (card) copyToClipboard(card.agy_prompt, "Copied AGY prompt — paste into Antigravity");
+    };
+  });
+  root.querySelectorAll("[data-home-done]").forEach((btn) => {
+    btn.onclick = () => {
+      toggleCoachCardState(btn.dataset.homeDone, "applied");
+      showToast("Marked action as done ✓");
+      if (onStateChange) onStateChange();
+    };
+  });
+}

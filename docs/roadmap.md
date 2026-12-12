@@ -1,40 +1,47 @@
 ---
+okf_version: "0.2"
 type: roadmap
-title: AGY Dashboard — Roadmap (v3 ideas)
-status: planning
-updated: 2026-12-10
+title: AGY Dashboard — v3 Roadmap
+status: in_progress
+updated: 2026-12-11
 ---
 
-# AGY Dashboard — Roadmap (v3 ideas)
-
-Ideas being collected for the next big planning pass. Nothing here is built yet.
+# AGY Dashboard — v3 Roadmap
 
 ## North Star
 
-> **Help users get the most out of their Gemini subscription and keep improving their AI habits.**
+> **Help users get the most out of their Gemini & Claude subscriptions and keep improving their AI habits.**
 
-Every widget must pass the **"So what?" test**:
-1. What does this mean for me? (plain English)
-2. Is this good or bad? (a benchmark or trend, not a raw count)
-3. What should I do next? (one concrete, copyable action)
+Every widget passes the **"So what?" test**:
+1. **What does this mean for me?** (plain English + `ⓘ` tooltips + Glossary drawer)
+2. **Is this good or bad?** (CVD-safe `✓` / `▲` / `◆` chips + `70%` & `85%` gauge ticks)
+3. **What should I do next?** (one concrete, copyable action)
 
-The dashboard is a **habit coach**, not a stats display: spot a habit → suggest a change → show that it improved.
+---
 
-## Known issues
+## Milestones
 
-- The active context / compact meter doesn't update after `/compact`.
+### ✅ Phase 1 — Design System, Modular `web/` Overhaul & `/compact` Meter Fix (Built)
+- **Active Whiteboard & `/compact` Fix**: Parses `CHECKPOINT` events (`compacted_pending` → `measured` with `% saved`) and picks `active_ctx` from the latest conversation containing human prompts (`<USER_REQUEST>`).
+- **Beginner-First IA + Pro Mode**: Regrouped into **Home · Usage · Coach · Skills**, with **Repos** and **MCP & Plugins** behind a persistent **Pro Mode** switch.
+- **Modular Zero-Build Front-End**: Split monolithic `template.html` into `web/index.html`, `web/css/*.css`, and `web/js/*.js` with CSP-hardened `/static/*` serving and single-file `--snapshot` export.
+- **CVD-Safe Accessibility (`DESIGN.md`)**: Decoupled Electric Indigo interactive CTAs from health statuses (`✓` Cyan-Teal, `▲` Bright Gold, `◆` Vermilion-Rose) and added `70%`/`85%` threshold ticks on all meters.
 
-## Idea areas
+### 🔜 v3.1 — Safe Local Write Backend & Quota Calibration
+- Loopback-only `POST /api/action/{preview,apply,undo}` protected by per-launch `X-AGY-Token` + `Origin`/`Host` validation.
+- Allowlist: append rule to `GEMINI.md`, toggle skills via `skills-disabled/`, and manage `~/.agy-dashboard/` state with diff preview, `.bak` backups, and 1-click Undo.
+- Plan presets (AI Pro / Ultra / Custom) + interactive **Calibrate** modal.
 
-1. **UI overhaul:** full redesign, clearer tabs, grouped filter pills.
-2. **Embedded AGY terminal:** the terminal in the middle, widgets around it (needs a secure, opt-in local backend).
-3. **Beginner-friendly Overview & Usage:** tooltips, glossary, "so what?" summaries, Beginner/Pro modes, weekly health score.
-4. **Actionable Top Tools:** success/failure rates, a wasted-call detector, token cost per tool, tool-mix health, better-tool suggestions, session timelines, week-over-week trends.
-5. **Recent Tasks & Coach:** `💡 Try:` tips that explain *why* and *how they help this session*, hidden when a session was already efficient; sessions told as short stories.
-6. **Skills:** redesign, an optional audio briefing of underused skills (via the Gemini Notebook CLI, played inline), per-skill enable/disable.
-7. **Repos tab:** multi-repo / multi-account status, recent commits, identity and hygiene warnings.
-8. **MCP & Plugins:** status, usage, enable/disable. Secrets are never read or displayed.
+### 🔜 v3.2 — Coach Brain, Tool Habits, Tip of the Day & Subagent Trace
+- **AI Habits Score (0–100)** across 4 pillars (*Efficiency, Context Hygiene, Model Fit, Skill Reach*).
+- **Actionable Tool Habits** (failure rates, wasted-call detector, token cost per tool, better-tool tips, week-over-week trends).
+- **Guided "Tip of the Day"**, **Read-only Swarm & Subagent handoff view** (`invoke_subagent` traces), **Session search + JSON export**, and 3-line session stories.
 
-## Constraints that stay
+### 🔜 v3.3 — Recommended Skills, Toggles, Packs & Opt-In Audio Briefing
+- Personalized **Recommended for You** row, per-skill enable/disable toggles & Skill Packs (via `v3.1`), context-budget warnings, and opt-in **Gemini Notebook (`nlm`)** inline audio briefings for underused skills.
 
-Zero dependencies by default · loopback-only · Stream-Safe Mode · nothing auto-written without the user clicking.
+### 🔜 v3.4 — Pro Tabs Upgrade (Multi-Repo Hygiene & MCP Insights)
+- Auto-discovered `~/source/repos/*` commit-quality badges, `~/.gitconfig` `includeIf` identity check, **local-only One-Click Commit to Repo** (staged preview + multi-line conventional message via `v3.1`), and sanitized MCP tool counts / last-used telemetry.
+
+### 🧭 v4+ — Future Horizon
+- Optional embedded AGY terminal companion, CLI proxy/routing, and remote lab integrations.
