@@ -1,8 +1,8 @@
-# AGY Dashboard v3
+# AGY Dashboard (v3 + v4 Cockpit on `main`)
 
-A lightweight, **zero-dependency** local web dashboard and AI habit coach for **Antigravity CLI (AGY)**. Monitor rolling Gemini & Claude quota pools, keep your active chat whiteboard lean with `/compact` tracking, turn repeat friction into permanent rules or skills, and explore your entire installed skill library — all locally at `http://127.0.0.1:8765/`.
+A lightweight, **zero-dependency** local web dashboard, embedded AGY terminal cockpit, and AI habit coach for **Antigravity CLI (AGY)**. Monitor rolling Gemini & Claude quota pools, keep your active chat whiteboard lean with `/compact` tracking, turn repeat friction into permanent rules or skills, stage prompts directly into a sandboxed `agy` terminal, and manage MCP servers, plugins, and idle conversation disk usage — all locally at `http://127.0.0.1:8765/`.
 
-Built with Python 3 standard library (`http.server`, `json`, `pathlib`) + plain HTML, CSS tokens, and native ES modules. Nothing leaves your machine.
+Built with Python 3 standard library (`http.server`, `ctypes` ConPTY / `pty`, RFC 6455 WebSocket, SSE, `json`, `pathlib`) + plain HTML, CSS tokens, native ES modules, and vendored MIT `xterm.js`. Nothing leaves your machine.
 
 ---
 
@@ -19,6 +19,23 @@ Built with Python 3 standard library (`http.server`, `json`, `pathlib`) + plain 
 | Pro: Multi-Account Repos & Local Commit | Pro: Sanitized MCP Tool Drawer & Plugins |
 |---|---|
 | ![Repos tab](./docs/screenshots/repos.png) | ![MCP and Plugins tab](./docs/screenshots/mcp.png) |
+
+---
+
+## v4 Embedded Terminal Cockpit & Live CLI Controls (on `main`)
+
+The latest commits on `main` (`v4.1`–`v4.3`, building toward `v4.0.0`) close the loop from telemetry insights to live Antigravity execution with zero `pip` or `npm` install steps:
+
+* **Resizable Split-Pane Terminal Drawer & 3-Column Cockpit Mode:** Press `` Ctrl+` `` or click **`>_ Terminal`** from any tab to dock a resizable live terminal drawer, or click **`Cockpit`** to switch into a 3-column IDE layout (*Fuel & Whiteboard HUD* left · *Live AGY Terminal* center · *Coach, Swarm & Skills quick-stage* right).
+* **Multi-Session Launch Bar & Vendored `xterm.js`:** Run up to `3` concurrent tabbed sessions (`MAX_TERMINAL_SESSIONS = 3`) over a pure Python 3 stdlib PTY (`pty_bridge.py`: Windows ConPTY / POSIX `pty`) and RFC 6455 loopback WebSocket (`ws_stdlib.py`) with vendored MIT `xterm.js` (`5.5.0`) + `xterm-addon-fit` (`0.10.0`). Configure Workspace (`~` or discovered Git repos), Session Mode (`New`, `Continue Latest -c`, or `Resume UUID` wired to Coach Session Story cards), Model preset (incl. `Orchestrator (Neon)` & `Orchestrator (Carbon)`), Execution Mode, and Reasoning Effort.
+* **Safe Prompt Staging (`▶ Send to Terminal`) & Quick-Slash Bar:** Click **`▶ Send to Terminal`** or **`▶ Stage`** on Coach cards, Guided Tips, Skills, MCP tools, Whiteboard `/compact`, or the Quick-Slash bar (`/compact`, `/plan`, `/grill-me`, `/wrapup`, `/usage`) to write text into AGY's input buffer **without** sending `\r`/`\n`, so you review before pressing `Enter`.
+* **Non-Intrusive Co-Pilot Bar (`aria-live="polite"`):** Surfaces actionable nudges right above the terminal canvas when Whiteboard crosses `70%`/`85%`, 5h fuel crosses `70%` (honoring `<50%` Claude weekly reserve), or a tool loop occurs — with 1-click mute per rule.
+* **Stream-Safe Terminal & Branch Masking:** Equal-length live PTY scrubbing masks OS usernames (`benso` → `user_`) and email addresses without misaligning ANSI TUI box-drawing borders, paired with a 1-click **Blur Curtain** (`blur(10px)`) and custom git branch masking (`feature/branch-N`).
+* **Native `agy` CLI Live Controls & Real-Time SSE HUD (`✓ Live · SSE`):**
+  * **1-Click Live Quota Sync (`POST /api/quota/sync`):** Runs `agy usage --json` via a 10-minute cached `QuotaSyncCache` on explicit click (never blocking `/api/refresh`) to overlay live Gemini & Claude % remaining and reset countdowns across Home, Usage, and Cockpit, keeping manual `Calibrate` as the offline fallback.
+  * **MCP & Plugin Enable/Disable Toggles (`mcp.toggle`, `plugin.toggle`):** Allowlisted diff preview + byte-exact `.bak` backup + 1-click Undo on **Pro → MCP & Plugins** (never reads `.mcp_secrets.json` or MCP `env`/`headers`/`args`).
+  * **Idle Conversation Disk Compactor (`conversations.compact`):** Scans idle saved chats (`GET /api/conversations/idle`), previews `agy conversations compact --dry-run`, applies `--yes`, and restores with 1-click `--undo`.
+  * **Real-Time SSE Watcher (`GET /api/events`):** `sse_watcher.py` polls active transcripts and `~/.agy-dashboard/` every `1.0s` (debounced) to auto-refresh HUD meters right after each turn finishes.
 
 ---
 
@@ -81,25 +98,31 @@ cd agy-dashboard
 
 Then open **http://127.0.0.1:8765/** in your browser.
 
-To export a standalone single-file offline HTML bundle (with all CSS and JS inlined):
+To export a standalone single-file offline HTML bundle (with all CSS and JS inlined, tokens stripped, and live terminal controls cleanly hidden behind `▲ Offline Snapshot`):
 ```bash
 python3 agy_dashboard.py --snapshot
+```
+
+To launch the live dashboard with the embedded terminal disabled (`403 terminal_disabled` on `/api/terminal/*`):
+```bash
+python3 agy_dashboard.py --serve --no-terminal
 ```
 
 ---
 
 ## Privacy & Security
-* **100% Local & CSP-Hardened:** Binds strictly to `127.0.0.1` with `Content-Security-Policy: default-src 'self'`, `X-Content-Type-Options: nosniff`, `Host` + `Origin` + per-launch `X-AGY-Token` request gating on all local write actions, and path-traversal-safe `/static/*` extension allowlisting (`.css`, `.js`, `.svg`).
-* **Zero Secrets Read:** Never opens `.mcp_secrets.json` and ignores all `env`, `headers`, and `args` values when reading `mcp_config.json`.
-* **Safe Local Writes with Backups & Undo (v3.1–v3.4):** Offline `--snapshot` builds strip the action token completely (`Live mode only`). In `--serve` mode, allowlisted edits (`coach.apply_rule`, `quota.set`, `quota.calibrate`, `skill.disable`/`enable`/`set_category`/`batch_toggle`, `repos.set_roots`, and local-only `git.commit`) require a single-use diff preview, save timestamped `.bak` backups in `~/.agy-dashboard/backups/` (or verify exact unpushed `HEAD` for soft-reset commit undo), and support 1-click Undo via the header **History** drawer.
-* **Stream-Safe Mode:** Toggle `Stream-Safe: ON` in the top header before recording or screen-sharing to mask local paths, prompt titles, correction quotes, account names, commit subjects, and repository names.
+* **100% Local & CSP-Hardened:** Binds strictly to `127.0.0.1` with `Content-Security-Policy: default-src 'self'; ... connect-src 'self' ws://127.0.0.1:* ws://localhost:*`, `X-Content-Type-Options: nosniff`, `Host` + `Origin` + `Sec-Fetch-Site` + per-launch `X-AGY-Token` request gating on all local write, CLI sync, and media actions, plus path-traversal-safe `/static/*` extension allowlisting (`.css`, `.js`, `.svg`).
+* **AGY-Only Terminal Sandbox & Single-Use Tickets:** Spawns **zero** PTY processes at startup (idle until clicked), resolves **only** the `agy`/`agy.exe` binary (never `powershell.exe`, `cmd.exe`, or `bash`, and never permits `--dangerously-skip-permissions`), restricts workspaces to `~` or discovered/configured repo roots, requires a 30-second single-use `ws_ticket` to upgrade WebSockets, and can be completely disabled with `--no-terminal`.
+* **Zero Secrets Read:** Never opens `.mcp_secrets.json` and ignores all `env`, `headers`, and `args` values when reading `mcp_config.json` or previewing `mcp.toggle` diffs.
+* **Safe Local Writes with Backups & Undo (v3.1–v4.3):** Offline `--snapshot` builds strip the action token completely (`Live mode only`). In `--serve` mode, allowlisted edits (`coach.apply_rule`, `quota.set`, `quota.calibrate`, `skill.disable`/`enable`/`set_category`/`batch_toggle`, `repos.set_roots`, local-only `git.commit`, `mcp.toggle`, `plugin.toggle`, and `conversations.compact`) require a single-use diff preview, save timestamped `.bak` backups in `~/.agy-dashboard/backups/` (or use `--undo` / unpushed `git reset --soft HEAD~1`), and support 1-click Undo via the header **History** drawer.
+* **Stream-Safe Mode:** Toggle `Stream-Safe: ON` in the top header before recording or screen-sharing to mask local paths, prompt titles, correction quotes, account names, commit subjects, non-default git branch names, and equal-length live terminal output (plus a 1-click **Blur Curtain** over the terminal canvas).
 
 ---
 
 ## Documentation
 * [Docs Index](./docs/index.md)
 * [Design System (`DESIGN.md`)](./DESIGN.md)
-* [v3 Roadmap](./docs/roadmap.md)
+* [Roadmap (`docs/roadmap.md`)](./docs/roadmap.md)
 
 ## License
 MIT — see [LICENSE](./LICENSE).

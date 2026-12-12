@@ -1,12 +1,12 @@
 ---
 okf_version: "0.2"
 type: roadmap
-title: AGY Dashboard — v3 Roadmap
+title: AGY Dashboard — Project Roadmap (v3 Shipped + v4 Cockpit)
 status: in_progress
-updated: 2026-12-11
+updated: 2026-12-12
 ---
 
-# AGY Dashboard — v3 Roadmap
+# AGY Dashboard — Project Roadmap
 
 ## North Star
 
@@ -48,5 +48,19 @@ Every widget passes the **"So what?" test**:
 ### ✅ v3.0.0 — Onboarding Welcome Guide & Final Release (Shipped)
 - Dismissible 3-step first-run Welcome Card on **Home** (replayable from Glossary), `Gemini 4 Neon` + `Orchestrator` telemetry parity, and full 6-tab Dark/Light + Stream-Safe verification (`54/54` tests passing).
 
-### 🧭 v4+ — Future Horizon
-- Optional embedded AGY terminal companion, CLI proxy/routing, and remote lab integrations.
+### ✅ v4.1 — Zero-Dep PTY + Loopback WebSocket Engine & Security Gate (Built on `main`)
+- Pure Python stdlib PTY bridge (`pty_bridge.py`: Windows ConPTY via `ctypes` + POSIX `pty.openpty()`) and RFC 6455 loopback WebSocket handler (`ws_stdlib.py`).
+- Strictly resolves only `agy`/`agy.exe`, enforces a closed argv allowlist (never `--dangerously-skip-permissions`), restricts workspaces to `~` or discovered/configured repos, caps at `3` concurrent sessions, requires 30s single-use `ws_ticket`, provides equal-length Stream-Safe scrubbing (`TerminalStreamer`), and supports `--no-terminal` (`77/77` tests passing).
+
+### ✅ v4.2 — Split-Pane Drawer, 3-Column Cockpit, Co-Pilot Bar & `▶ Send to Terminal` (Built on `main`)
+- Vendored MIT `xterm.js@5.5.0` + `xterm-addon-fit@0.10.0` (`web/vendor/`).
+- Resizable Split-Pane Terminal Drawer (`` Ctrl+` ``), 1-click 3-Column Cockpit Mode, 3-tab single-row Launch Bar (Workspace, New/Continue/Resume UUID, Model, Mode, Effort), Quick-Slash chip bar, Non-Intrusive Co-Pilot bar (`aria-live="polite"` + per-rule mute), 1-click Blur Curtain (`blur(10px)`), and `maskBranchName()` for non-default branches (`82/82` tests passing).
+- Wired **`▶ Send to Terminal`** / **`▶ Stage`** (never sends `\r`/`\n`) + **`▶ Resume in Terminal`** across Home, Coach, Skills, and MCP & Plugins, while keeping offline `--snapshot` isolated cleanly.
+
+### ✅ v4.3 — Native `agy` CLI Live Control & Real-Time SSE Watcher (Built on `main`)
+- **`agy_cli.py`**: Cached 1-click **Sync Live Quota** (`POST /api/quota/sync` → `agy usage --json`, 10m TTL, never blocking `/api/refresh`) overlaying live Gemini & Claude % remaining + reset timers, alongside validated `models`, `conversations list`, `mcp/plugin` toggles, and `conversations compact` wrappers.
+- **`sse_watcher.py` & `GET /api/events`**: 1.0s debounced transcript & state watcher powering `✓ Live · SSE` auto-refresh in `web/js/main.js`.
+- **`actions.py` & UI Controls**: Allowlisted `mcp.toggle`, `plugin.toggle` (`.bak` + 1-click Undo, zero secret/env/header/arg exposure), and `conversations.compact` (`--dry-run` / `--yes` / `--undo`), plus Orchestrator (`Neon`/`Carbon`) launch presets (`91/91` tests passing).
+
+### 🚧 v4.0.0 — Final Release Polish, Visual/A11y Audit & Tag (Next)
+- Full Playwright visual & accessibility sweep across all 6 tabs + Split-Pane Drawer + Cockpit Mode (Dark/Light, Stream-Safe ON), refreshed `docs/screenshots/*.png` (incl. `cockpit.png`), and annotated `v4.0.0` release tag.
