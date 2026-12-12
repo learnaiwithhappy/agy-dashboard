@@ -14,6 +14,7 @@ import {
   showToast,
 } from "./util.js";
 import { activateTab, openSkillModalBySlug } from "./ui.js";
+import { actionsEnabled, applyCoachRuleFlow, openCalibrateModal } from "./actions.js";
 
 function buildHeadline(w5, ctx, openCards) {
   if (ctx && ctx.state !== "compacted_pending" && ctx.status === "critical") {
@@ -139,22 +140,35 @@ function renderWhiteboardCard(ctx) {
   `;
 }
 
-export function renderHome(onStateChange) {
+export function renderHome(onStateChange, onLiveRefresh) {
   const root = document.getElementById("panel-home");
   if (!root) return;
+  const refreshCb = onLiveRefresh || onStateChange;
+  const canAct = actionsEnabled();
 
   const windows = state.data.windows || [];
+  const claudeWindows = state.data.claude_windows || [];
   const w5 = windows.find((w) => w.key === "5h") || { used: 0, limit: 22.03, remaining: 22.03, pct: 0, turns: 0, status: "healthy" };
   const w7 = windows.find((w) => w.key === "7d") || { used: 0, limit: 634.4, remaining: 634.4, pct: 0, turns: 0, status: "healthy" };
+  const cw7 = claudeWindows.find((w) => w.key === "7d") || null;
   const ctx = state.data.active_ctx;
   const openCards = getOpenPlaybookCards();
   const topActions = openCards.slice(0, 3);
   const recentSessions = (state.data.sessions || []).slice(0, 3);
 
   const claudeModels = (state.data.model_breakdown || []).filter((m) => m.tier === "Claude / GPT Pool");
-  const claudeTurns7d = claudeModels.reduce((acc, m) => acc + Number(m.turns || 0), 0);
+  const claudeTurns7d = cw7 ? Number(cw7.turns || 0) : claudeModels.reduce((acc, m) => acc + Number(m.turns || 0), 0);
 
   const hero = buildHeadline(w5, ctx, openCards);
+
+  const renderApplyBtn = (c) => {
+    if (c.kind !== "rule" && c.kind !== "underused_skill") return "";
+    if (c.already_covered) return "";
+    if (!canAct) {
+      return `<button type="button" class="btn btn-sm" disabled title="Live mode only — run agy_dashboard.py --serve">Apply (Live mode only)</button>`;
+    }
+    return `<button type="button" class="btn btn-sm" data-home-apply="${esc(c.id)}">Apply to GEMINI.md</button>`;
+  };
 
   const actionsHtml = topActions.length
     ? topActions
@@ -174,7 +188,7 @@ export function renderHome(onStateChange) {
             <div class="action-foot">
               <button type="button" class="btn btn-primary btn-sm" data-home-copy="${esc(c.id)}">Copy AGY Prompt</button>
               ${c.skill_slug ? `<button type="button" class="btn btn-sm" data-home-skill="${esc(c.skill_slug)}">Preview Skill</button>` : ""}
-              <button type="button" class="btn btn-sm" disabled title="1-click local Apply with backup & undo arrives in v3.1">Apply (v3.1)</button>
+              ${renderApplyBtn(c)}
               <button type="button" class="btn btn-sm" data-home-done="${esc(c.id)}">✓ Done</button>
             </div>
           </article>
@@ -285,11 +299,14 @@ export function renderHome(onStateChange) {
           <p class="so-what" style="margin-bottom:10px;">Short-term Gemini sprint tank. Resets continuously as turns age past 5 hours.</p>
           <div class="meter-block">
             <div class="meter-figure">
-              <span class="meter-big">${w5.used.toFixed(2)} <span class="meter-unit">/ ${w5.limit.toFixed(1)} cr</span></span>
+              <span class="meter-big">${w5.used.toFixed(2)} <span class="meter-unit">/ ${w5.limit.toFixed(1)} est. cr</span></span>
               <span class="meter-unit">${w5.remaining.toFixed(2)} cr left</span>
             </div>
             ${renderTickMeter(w5.pct, w5.status)}
             <div class="meter-caption">${fmtNum(w5.turns)} turns (${fmtK(w5.tokens)} tok) in the last 5h.</div>
+          </div>
+          <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+            ${canAct ? `<button type="button" class="btn btn-sm" data-home-cal-pool="gemini" data-home-cal-win="5h">Calibrate</button>` : `<button type="button" class="btn btn-sm" disabled title="Live mode only">Calibrate</button>`}
           </div>
         </div>
 
@@ -304,13 +321,17 @@ export function renderHome(onStateChange) {
           <p class="so-what" style="margin-bottom:10px;">Gemini weekly marathon tank + separate Claude/GPT activity.</p>
           <div class="meter-block">
             <div class="meter-figure">
-              <span class="meter-big">${w7.used.toFixed(1)} <span class="meter-unit">/ ${w7.limit.toFixed(0)} cr</span></span>
+              <span class="meter-big">${w7.used.toFixed(1)} <span class="meter-unit">/ ${w7.limit.toFixed(0)} est. cr</span></span>
               <span class="meter-unit">${w7.remaining.toFixed(1)} cr left</span>
             </div>
             ${renderTickMeter(w7.pct, w7.status)}
             <div class="meter-caption">
-              Gemini pool: ${fmtNum(w7.turns)} turns · Separate Claude/GPT pool: <strong>${fmtNum(claudeTurns7d)} turns</strong> (0 Gemini cr).
+              Gemini pool: ${fmtNum(w7.turns)} turns · Claude/GPT pool: <strong>${fmtNum(claudeTurns7d)} turns</strong>${cw7 && cw7.pct !== null ? ` (${cw7.pct}% of est. ceiling)` : cw7 ? ` (${fmtK(cw7.used_tokens)} est. tok · uncalibrated)` : " (0 Gemini cr)"}.
             </div>
+          </div>
+          <div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
+            ${canAct ? `<button type="button" class="btn btn-sm" data-home-cal-pool="gemini" data-home-cal-win="7d">Calibrate Gemini</button>` : ""}
+            ${canAct ? `<button type="button" class="btn btn-sm" data-home-cal-pool="claude" data-home-cal-win="7d">Calibrate Claude</button>` : ""}
           </div>
         </div>
 
@@ -333,6 +354,13 @@ export function renderHome(onStateChange) {
       const card = (state.data.coach_playbook || []).find((c) => c.id === btn.dataset.homeCopy);
       if (card) copyToClipboard(card.agy_prompt, "Copied AGY prompt — paste into Antigravity");
     };
+  });
+  root.querySelectorAll("[data-home-apply]").forEach((btn) => {
+    btn.onclick = () => applyCoachRuleFlow(btn.dataset.homeApply, refreshCb);
+  });
+  root.querySelectorAll("[data-home-cal-pool]").forEach((btn) => {
+    btn.onclick = () =>
+      openCalibrateModal(btn.dataset.homeCalPool || "gemini", btn.dataset.homeCalWin || "5h", refreshCb);
   });
   root.querySelectorAll("[data-home-done]").forEach((btn) => {
     btn.onclick = () => {

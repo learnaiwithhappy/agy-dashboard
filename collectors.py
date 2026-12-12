@@ -28,6 +28,8 @@ KNOWLEDGE_DIR = HOME / "knowledge"
 QUOTA_CONFIG_PATH = KNOWLEDGE_DIR / "scripts" / "quota_budget_config.json"
 GEMINI_MD_PATH = GEMINI_DIR / "config" / "GEMINI.md"  # read-only, never returned in payload
 AGY_STATE_DIR = HOME / ".agy-dashboard"
+DASHBOARD_QUOTA_PATH = AGY_STATE_DIR / "quota_config.json"
+_ORIG_DASHBOARD_QUOTA_PATH = DASHBOARD_QUOTA_PATH
 COACH_LOOKBACK_DAYS = 14
 
 TIER_WEIGHTS = {
@@ -191,7 +193,54 @@ def load_quota_config() -> dict[str, Any]:
     if QUOTA_CONFIG_PATH.exists():
         try:
             data = json.loads(QUOTA_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
-            cfg.update(data)
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception:
+            pass
+
+    cfg["gemini_pool"] = {
+        "preset": "calibrated-default",
+        "rolling_5h_credit_limit": float(cfg.get("rolling_5h_credit_limit", 22.03)),
+        "daily_24h_credit_limit": float(cfg.get("daily_24h_credit_limit", 88.12)),
+        "weekly_7d_credit_limit": float(cfg.get("weekly_7d_credit_limit", 634.4)),
+    }
+    cfg["claude_pool"] = {
+        "preset": "custom",
+        "rolling_5h_token_limit": None,
+        "weekly_7d_token_limit": None,
+    }
+    cfg["calibrations"] = []
+
+    dash_path = (
+        DASHBOARD_QUOTA_PATH
+        if DASHBOARD_QUOTA_PATH != _ORIG_DASHBOARD_QUOTA_PATH
+        else (AGY_STATE_DIR / "quota_config.json")
+    )
+    if dash_path.exists():
+        try:
+            ddata = json.loads(dash_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(ddata, dict):
+                g_over = ddata.get("gemini")
+                if isinstance(g_over, dict):
+                    if isinstance(g_over.get("preset"), str):
+                        cfg["gemini_pool"]["preset"] = g_over["preset"]
+                    for k in ("rolling_5h_credit_limit", "daily_24h_credit_limit", "weekly_7d_credit_limit"):
+                        v = g_over.get(k)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0:
+                            cfg[k] = float(v)
+                            cfg["gemini_pool"][k] = float(v)
+                c_over = ddata.get("claude")
+                if isinstance(c_over, dict):
+                    if isinstance(c_over.get("preset"), str):
+                        cfg["claude_pool"]["preset"] = c_over["preset"]
+                    for k in ("rolling_5h_token_limit", "weekly_7d_token_limit"):
+                        v = c_over.get(k)
+                        if v is None:
+                            cfg["claude_pool"][k] = None
+                        elif isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0:
+                            cfg["claude_pool"][k] = int(round(float(v)))
+                if isinstance(ddata.get("calibrations"), list):
+                    cfg["calibrations"] = ddata["calibrations"]
         except Exception:
             pass
     return cfg
@@ -299,6 +348,10 @@ def collect_transcript_telemetry() -> dict[str, Any]:
         "5h": {"turns": 0, "tokens": 0, "credits": 0.0},
         "24h": {"turns": 0, "tokens": 0, "credits": 0.0},
         "7d": {"turns": 0, "tokens": 0, "credits": 0.0},
+    }
+    claude_windows = {
+        "5h": {"turns": 0, "tokens": 0},
+        "7d": {"turns": 0, "tokens": 0},
     }
 
     model_breakdown: dict[str, dict[str, Any]] = {}
@@ -505,11 +558,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                         # Rolling windows & 7d breakdown
                         if dt and dt >= cutoff_7d:
                             had_7d = True
-                            windows["7d"]["turns"] += 1
-                            windows["7d"]["tokens"] += eff_tok
-                            windows["7d"]["credits"] += turn_cr
-
-                            mb = model_breakdown.setdefault(p_model, {
+                            model_breakdown.setdefault(p_model, {
                                 "model": p_model,
                                 "tier": tier,
                                 "turns": 0,
@@ -518,6 +567,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                                 "output_tokens": 0,
                                 "credits": 0.0,
                             })
+                            mb = model_breakdown[p_model]
                             mb["turns"] += 1
                             mb["input_tokens"] += in_t
                             mb["cache_tokens"] += cache_t
@@ -530,14 +580,24 @@ def collect_transcript_telemetry() -> dict[str, Any]:
                                 daily_7d[lkey]["tokens"] += eff_tok
                                 daily_7d[lkey]["credits"] += turn_cr
 
-                            if dt >= cutoff_24h:
-                                windows["24h"]["turns"] += 1
-                                windows["24h"]["tokens"] += eff_tok
-                                windows["24h"]["credits"] += turn_cr
-                            if dt >= cutoff_5h:
-                                windows["5h"]["turns"] += 1
-                                windows["5h"]["tokens"] += eff_tok
-                                windows["5h"]["credits"] += turn_cr
+                            if tier == "Claude / GPT Pool":
+                                claude_windows["7d"]["turns"] += 1
+                                claude_windows["7d"]["tokens"] += eff_tok
+                                if dt >= cutoff_5h:
+                                    claude_windows["5h"]["turns"] += 1
+                                    claude_windows["5h"]["tokens"] += eff_tok
+                            else:
+                                windows["7d"]["turns"] += 1
+                                windows["7d"]["tokens"] += eff_tok
+                                windows["7d"]["credits"] += turn_cr
+                                if dt >= cutoff_24h:
+                                    windows["24h"]["turns"] += 1
+                                    windows["24h"]["tokens"] += eff_tok
+                                    windows["24h"]["credits"] += turn_cr
+                                if dt >= cutoff_5h:
+                                    windows["5h"]["turns"] += 1
+                                    windows["5h"]["tokens"] += eff_tok
+                                    windows["5h"]["credits"] += turn_cr
             except Exception:
                 continue
 
@@ -676,6 +736,7 @@ def collect_transcript_telemetry() -> dict[str, Any]:
 
     return {
         "windows": windows,
+        "claude_windows": claude_windows,
         "daily_7d": daily_list,
         "model_breakdown": model_list,
         "sessions": sessions[:15],
@@ -1020,12 +1081,53 @@ def build_dashboard_payload() -> dict[str, Any]:
             "status": status,
         })
 
+    claude_pool_cfg = cfg.get("claude_pool") or {}
+    claude_raw = telem.get("claude_windows") or {"5h": {"turns": 0, "tokens": 0}, "7d": {"turns": 0, "tokens": 0}}
+    claude_window_cards = []
+    for key, label, sub, cfg_key in [
+        ("5h", "Claude 5-Hour Window", "Burst Pool (Est. Tokens)", "rolling_5h_token_limit"),
+        ("7d", "Claude 7-Day Window", "Weekly Pool (Est. Tokens)", "weekly_7d_token_limit"),
+    ]:
+        used_tok = int(claude_raw.get(key, {}).get("tokens", 0) or 0)
+        lim_tok = claude_pool_cfg.get(cfg_key)
+        if lim_tok is not None and float(lim_tok) > 0:
+            lim_int = int(round(float(lim_tok)))
+            pct = round((used_tok / lim_int) * 100.0, 1)
+            rem_tok: int | None = max(0, lim_int - used_tok)
+            status = "critical" if pct >= crit_pct else ("warn" if pct >= warn_pct else "healthy")
+        else:
+            lim_int = None
+            pct = None
+            rem_tok = None
+            status = "uncalibrated"
+        claude_window_cards.append({
+            "key": key,
+            "label": label,
+            "sub": sub,
+            "used_tokens": used_tok,
+            "limit_tokens": lim_int,
+            "remaining_tokens": rem_tok,
+            "pct": pct,
+            "turns": int(claude_raw.get(key, {}).get("turns", 0) or 0),
+            "status": status,
+        })
+
+    calibrations = cfg.get("calibrations") or []
+    quota_meta = {
+        "gemini_preset": str((cfg.get("gemini_pool") or {}).get("preset", "calibrated-default")),
+        "claude_preset": str(claude_pool_cfg.get("preset", "custom")),
+        "calibrations_count": len(calibrations),
+        "last_calibration": calibrations[-1] if calibrations else None,
+    }
+
     return {
         "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "active_model": active_model,
         "active_tier": map_model_to_tier(active_model),
         "warn_pct": warn_pct,
         "windows": window_cards,
+        "claude_windows": claude_window_cards,
+        "quota_meta": quota_meta,
         "daily_7d": telem["daily_7d"],
         "model_breakdown": telem["model_breakdown"],
         "sessions": telem["sessions"],

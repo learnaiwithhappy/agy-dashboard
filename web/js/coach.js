@@ -13,6 +13,7 @@ import {
   showToast,
 } from "./util.js";
 import { openSkillModalBySlug } from "./ui.js";
+import { actionsEnabled, applyCoachRuleFlow } from "./actions.js";
 
 const KIND_LABELS = {
   rule: "Rule (GEMINI.md)",
@@ -33,9 +34,11 @@ function renderEvidenceList(card) {
     .join("");
 }
 
-export function renderCoach(onStateChange) {
+export function renderCoach(onStateChange, onLiveRefresh) {
   const root = document.getElementById("panel-coach");
   if (!root) return;
+  const refreshCb = onLiveRefresh || onStateChange;
+  const canAct = actionsEnabled();
 
   const cards = state.data.coach_playbook || [];
   const stats = state.data.coach_stats || {};
@@ -99,7 +102,13 @@ export function renderCoach(onStateChange) {
                 <button type="button" class="btn btn-primary btn-sm" data-pb-action="copy-prompt">Copy AGY Prompt</button>
                 <button type="button" class="btn btn-sm" data-pb-action="copy-md">Copy Markdown</button>
                 ${c.skill_slug ? `<button type="button" class="btn btn-sm" data-pb-skill="${esc(c.skill_slug)}">Preview Skill</button>` : ""}
-                <button type="button" class="btn btn-sm" disabled title="1-click local Apply with backup & undo arrives in v3.1">Apply (v3.1)</button>
+                ${
+                  (c.kind === "rule" || c.kind === "underused_skill") && !c.already_covered
+                    ? canAct
+                      ? `<button type="button" class="btn btn-sm" data-pb-action="apply-rule">Apply to GEMINI.md</button>`
+                      : `<button type="button" class="btn btn-sm" disabled title="Live mode only — run agy_dashboard.py --serve">Apply (Live mode only)</button>`
+                    : ""
+                }
                 <button type="button" class="btn btn-sm" data-pb-toggle="applied">${handled === "applied" ? "Undo Applied" : "✓ Mark Applied"}</button>
                 <button type="button" class="btn btn-sm" data-pb-toggle="dismissed">${handled === "dismissed" ? "Restore" : "Dismiss"}</button>
               </div>
@@ -333,6 +342,8 @@ export function renderCoach(onStateChange) {
       copyToClipboard(card.agy_prompt, "Copied AGY prompt — paste into Antigravity");
     } else if (btn.dataset.pbAction === "copy-md") {
       copyToClipboard(card.markdown, "Copied proposed Markdown");
+    } else if (btn.dataset.pbAction === "apply-rule") {
+      applyCoachRuleFlow(card.id, refreshCb);
     } else if (btn.dataset.pbSkill) {
       openSkillModalBySlug(btn.dataset.pbSkill);
     } else if (btn.dataset.pbToggle) {

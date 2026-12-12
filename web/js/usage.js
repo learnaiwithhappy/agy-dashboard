@@ -9,12 +9,15 @@ import {
   renderTickMeter,
   renderInfoBtn,
 } from "./util.js";
+import { actionsEnabled, openCalibrateModal } from "./actions.js";
 
-export function renderUsage() {
+export function renderUsage(onRefresh) {
   const root = document.getElementById("panel-usage");
   if (!root) return;
+  const canAct = actionsEnabled();
 
   const windows = state.data.windows || [];
+  const claudeWindows = state.data.claude_windows || [];
   const daily = state.data.daily_7d || [];
   const models = state.data.model_breakdown || [];
   const tools = state.data.top_tools || [];
@@ -55,11 +58,55 @@ export function renderUsage() {
           <p class="so-what" style="margin-bottom:10px;">${esc(soWhatForWin[w.key] || w.sub)}</p>
           <div class="meter-block">
             <div class="meter-figure">
-              <span class="meter-big">${w.used.toFixed(2)} <span class="meter-unit">/ ${w.limit.toFixed(1)} cr</span></span>
+              <span class="meter-big">${w.used.toFixed(2)} <span class="meter-unit">/ ${w.limit.toFixed(1)} est. cr</span></span>
               <span class="meter-unit">${w.remaining.toFixed(2)} cr left</span>
             </div>
             ${renderTickMeter(w.pct, w.status)}
-            <div class="meter-caption">${fmtNum(w.turns)} turns · ${fmtK(w.tokens)} calibrated tokens</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;">
+              <span class="meter-caption">${fmtNum(w.turns)} turns · ${fmtK(w.tokens)} est. tokens</span>
+              ${canAct ? `<button type="button" class="btn btn-sm" data-cal-pool="gemini" data-cal-win="${esc(w.key)}">Calibrate</button>` : `<button type="button" class="btn btn-sm" disabled title="Live mode only">Calibrate</button>`}
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const claudeCardsHtml = claudeWindows
+    .map((cw) => {
+      const calibrated = cw.limit_tokens !== null && cw.limit_tokens !== undefined;
+      const stTxt = !calibrated
+        ? "Not calibrated yet"
+        : cw.status === "critical"
+        ? `Critical ${cw.pct}%`
+        : cw.status === "warn"
+        ? `Warm ${cw.pct}%`
+        : `Healthy ${cw.pct}%`;
+      const pillKind = !calibrated ? "ok" : cw.status;
+      return `
+        <div class="card-panel card-panel-sm">
+          <div class="panel-head">
+            <div class="panel-title-row">
+              <h2 class="panel-title">${esc(cw.label)}</h2>
+              ${renderInfoBtn("weekly_7d")}
+            </div>
+            ${calibrated ? renderStatusPill(pillKind, stTxt) : `<span class="tag-chip">${esc(stTxt)}</span>`}
+          </div>
+          <p class="so-what" style="margin-bottom:10px;">Separate Claude / GPT quota pool tracked in estimated tokens.</p>
+          <div class="meter-block">
+            <div class="meter-figure">
+              <span class="meter-big">${fmtK(cw.used_tokens)} <span class="meter-unit">${calibrated ? `/ ${fmtK(cw.limit_tokens)} est. tok` : "est. tokens used"}</span></span>
+              <span class="meter-unit">${calibrated ? `${fmtK(cw.remaining_tokens)} est. left` : `${fmtNum(cw.turns)} turns`}</span>
+            </div>
+            ${
+              calibrated
+                ? renderTickMeter(cw.pct, cw.status)
+                : `<div class="meter-caption">Run <code>/usage</code> in Antigravity and click <strong>Calibrate</strong> to set your estimated ceiling.</div>`
+            }
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;">
+              <span class="meter-caption">${fmtNum(cw.turns)} turns · ${esc(cw.sub)}</span>
+              ${canAct ? `<button type="button" class="btn btn-sm" data-cal-pool="claude" data-cal-win="${esc(cw.key)}">Calibrate</button>` : `<button type="button" class="btn btn-sm" disabled title="Live mode only">Calibrate</button>`}
+            </div>
           </div>
         </div>
       `;
@@ -146,6 +193,7 @@ export function renderUsage() {
   root.innerHTML = `
     <div class="stack-md">
       <div class="grid-3">${winCardsHtml}</div>
+      ${claudeCardsHtml ? `<div class="grid-2">${claudeCardsHtml}</div>` : ""}
 
       <div class="grid-2">
         <div class="card-panel">
@@ -224,4 +272,9 @@ export function renderUsage() {
       </div>
     </div>
   `;
+
+  root.querySelectorAll("[data-cal-pool]").forEach((btn) => {
+    btn.onclick = () =>
+      openCalibrateModal(btn.dataset.calPool || "gemini", btn.dataset.calWin || "5h", onRefresh);
+  });
 }

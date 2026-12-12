@@ -28,12 +28,12 @@ Every widget answers three plain-English questions: *What does this mean for me?
    * **5-Hour Burst, 7-Day Dual-Pool & Chat Whiteboard Meters** with permanent `70%` and `85%` threshold ticks and live `/compact` `CHECKPOINT` tracking (`Compacted · Measuring` → `Last /compact saved N%`).
    * **Recent Sessions at a Glance** showing model tier fit and matching skills to try.
 2. **Usage**
-   * **Rolling 5-Hour, 24-Hour & 7-Day Quota Gauges** with `ⓘ` plain-English tooltips.
+   * **Rolling 5-Hour, 24-Hour & 7-Day Quota Gauges + Claude / GPT Separate Pool** with `ⓘ` plain-English tooltips and an interactive **Calibrate** modal matching Antigravity's `/usage` readout.
    * **7-Day Daily Credit Spend Chart** & **Model Split / Dual-Pool Balance** (`Argon 1.00x`, `Carbon 0.25x`, `Hydrogen 0.08x`, and separate `Claude / GPT` pool).
    * **7-Day Token Mix & Cache Hit %** (`Fresh Input` vs. `Cache Read` vs. `Output`).
    * **Top Tools & Loop Detector** flagging sessions with 6+ consecutive identical tool calls.
 3. **Coach**
-   * **Coach Playbook** scanning local transcripts (zero AI calls, zero token cost) for repeated corrections, shell error signatures, underused skills, starter `SKILL.md` ideas, and un-compacted context bloat.
+   * **Coach Playbook** scanning local transcripts (zero AI calls, zero token cost) for repeated corrections, shell error signatures, underused skills, starter `SKILL.md` ideas, and un-compacted context bloat — with 1-click **Apply to GEMINI.md** diff preview, `.bak` backups, and **Undo**.
    * **Recent Sessions Breakdown** + **Logged Milestone Credit History** + sticky **Slash Command Cheat Sheet** right rail.
 4. **Skills**
    * **260px Left Facet Sidebar with Live Counts** across **Status** (`My Stack`, `Used`, `Unused`, `Bookmarked`), **Source** (`Personal`, `Plugin`, `Curated CLI`, `Community Pack`), and **Category** (with optional `~/.agy-dashboard/skill_categories.json` overrides).
@@ -79,9 +79,9 @@ python3 agy_dashboard.py --snapshot
 ---
 
 ## Privacy & Security
-* **100% Local & CSP-Hardened:** Binds strictly to `127.0.0.1` with `Content-Security-Policy: default-src 'self'`, `X-Content-Type-Options: nosniff`, and path-traversal-safe `/static/*` extension allowlisting (`.css`, `.js`, `.svg`).
+* **100% Local & CSP-Hardened:** Binds strictly to `127.0.0.1` with `Content-Security-Policy: default-src 'self'`, `X-Content-Type-Options: nosniff`, `Host` + `Origin` + per-launch `X-AGY-Token` request gating on all local write actions, and path-traversal-safe `/static/*` extension allowlisting (`.css`, `.js`, `.svg`).
 * **Zero Secrets Read:** Never opens `.mcp_secrets.json` and ignores all `env`, `headers`, and `args` values when reading `mcp_config.json`.
-* **Read-Only Telemetry & Coach (Phase 1):** `GEMINI.md` is checked read-only in memory for already-covered rules and never returned in the JSON payload.
+* **Safe Local Writes with Backups & Undo (v3.1):** Offline `--snapshot` builds strip the action token completely (`Live mode only`). In `--serve` mode, allowlisted edits (`coach.apply_rule`, `quota.set`, `quota.calibrate`) require a single-use diff preview, save timestamped `.bak` backups in `~/.agy-dashboard/backups/`, and support 1-click Undo via the header **History** drawer.
 * **Stream-Safe Mode:** Toggle `Stream-Safe: ON` in the top header before recording or screen-sharing to mask local paths, prompt titles, correction quotes, and repository names.
 
 ---

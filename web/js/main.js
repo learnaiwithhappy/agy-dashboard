@@ -24,6 +24,7 @@ import { renderCoach } from "./coach.js";
 import { renderSkills } from "./skills.js";
 import { renderRepos } from "./repos.js";
 import { renderMcp } from "./mcp.js";
+import { initActionUI } from "./actions.js";
 
 function syncHeaderControls() {
   document.getElementById("activeModelTop").textContent = state.data.active_model || "Unknown";
@@ -66,9 +67,10 @@ function syncHeaderControls() {
 
 export function renderAll() {
   syncHeaderControls();
-  renderHome(renderAll);
-  renderUsage();
-  renderCoach(renderAll);
+  const refreshCb = () => refreshNow(true);
+  renderHome(renderAll, refreshCb);
+  renderUsage(refreshCb);
+  renderCoach(renderAll, refreshCb);
   renderSkills();
   renderRepos();
   renderMcp();
@@ -109,6 +111,7 @@ function boot() {
   initTooltips();
   initGlossaryDrawer();
   initModalEvents();
+  initActionUI(() => refreshNow(true));
 
   document.getElementById("refreshBtn")?.addEventListener("click", () => refreshNow(false));
 

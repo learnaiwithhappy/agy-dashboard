@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hmac
 import json
 import re
+import secrets
 import sys
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -51,6 +54,7 @@ SNAPSHOT_JS_ORDER = [
     "js/state.js",
     "js/util.js",
     "js/ui.js",
+    "js/actions.js",
     "js/home.js",
     "js/usage.js",
     "js/coach.js",
@@ -60,9 +64,12 @@ SNAPSHOT_JS_ORDER = [
     "js/main.js",
 ]
 
+MAX_ACTION_BODY_BYTES = 16384
+
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import actions  # noqa: E402
 import collectors  # noqa: E402
 
 
@@ -80,10 +87,11 @@ def _bundle_inline_js() -> str:
     return "\n\n".join(chunks).replace("</script", "<\\/script")
 
 
-def render_page(payload: dict[str, Any], inline: bool = False) -> str:
+def render_page(payload: dict[str, Any], inline: bool = False, token: str = "") -> str:
     tpl = INDEX_PATH.read_text(encoding="utf-8")
     data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    html = tpl.replace("__DATA_JSON__", data_json)
+    safe_token = "" if inline else (token or "")
+    html = tpl.replace("__AGY_TOKEN__", safe_token).replace("__DATA_JSON__", data_json)
 
     if not inline:
         return html
@@ -147,7 +155,75 @@ def resolve_static_asset(request_path: str) -> tuple[str, bytes] | None:
     return STATIC_TYPES[target.suffix.lower()], target.read_bytes()
 
 
-def make_handler():
+def _build_default_engine() -> tuple[actions.ActionEngine, Callable[[dict[str, Any]], None]]:
+    cache_lock = threading.Lock()
+    cache: dict[str, dict[str, Any] | None] = {"payload": None}
+
+    def set_cached_payload(payload: dict[str, Any]) -> None:
+        with cache_lock:
+            cache["payload"] = payload
+
+    def get_cached_payload(force_refresh: bool = False) -> dict[str, Any]:
+        with cache_lock:
+            if force_refresh or cache["payload"] is None:
+                cache["payload"] = collectors.build_dashboard_payload()
+            return cache["payload"]  # type: ignore[return-value]
+
+    def card_lookup(card_id: str) -> dict[str, Any] | None:
+        pl = get_cached_payload(force_refresh=False)
+        card = next((c for c in pl.get("coach_playbook", []) if c.get("id") == card_id), None)
+        if card is None or card.get("already_covered"):
+            pl = get_cached_payload(force_refresh=True)
+            card = next((c for c in pl.get("coach_playbook", []) if c.get("id") == card_id), None)
+        return card
+
+    def usage_provider() -> dict[str, dict[str, float]]:
+        pl = get_cached_payload(force_refresh=False)
+        return {
+            "gemini": {
+                str(w.get("key")): float(w.get("used") or 0.0)
+                for w in pl.get("windows", [])
+                if w.get("key")
+            },
+            "claude": {
+                str(w.get("key")): float(w.get("used_tokens") or 0)
+                for w in pl.get("claude_windows", [])
+                if w.get("key")
+            },
+        }
+
+    skill_roots = {
+        "Personal": collectors.GEMINI_DIR / "config" / "skills",
+        "Plugin": collectors.PLUGINS_DIR,
+        "Curated CLI": collectors.GEMINI_DIR / "antigravity-cli" / "skills",
+        "Community Pack": collectors.GEMINI_DIR / "skills",
+    }
+    engine = actions.ActionEngine(
+        state_dir=collectors.AGY_STATE_DIR,
+        gemini_md_path=collectors.GEMINI_MD_PATH,
+        skill_roots=skill_roots,
+        card_lookup=card_lookup,
+        usage_provider=usage_provider,
+    )
+    return engine, set_cached_payload
+
+
+def make_handler(
+    port: int = 8765,
+    token: str | None = None,
+    engine: actions.ActionEngine | None = None,
+):
+    allowed_port = int(port)
+    expected_token = secrets.token_urlsafe(32) if token is None else token
+    allowed_hosts = {f"127.0.0.1:{allowed_port}", f"localhost:{allowed_port}"}
+    allowed_origins = {f"http://127.0.0.1:{allowed_port}", f"http://localhost:{allowed_port}"}
+
+    if engine is None:
+        action_engine, update_payload_cache = _build_default_engine()
+    else:
+        action_engine = engine
+        update_payload_cache = lambda _pl: None  # noqa: E731
+
     class DashboardHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
@@ -162,8 +238,46 @@ def make_handler():
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send(code, "application/json; charset=utf-8", body)
+
+        def _send_err(self, code: int, err_code: str, message: str) -> None:
+            self._send_json(code, {"error": message, "code": err_code})
+
+        def _check_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self._send_err(403, "bad_host", "Forbidden Host header.")
+                return False
+            return True
+
+        def _check_token(self) -> bool:
+            provided = (self.headers.get("X-AGY-Token") or "").strip()
+            if not expected_token or not provided or not hmac.compare_digest(provided, expected_token):
+                self._send_err(403, "bad_token", "Invalid or missing X-AGY-Token.")
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            if not self._check_host():
+                return
+            self._send_err(405, "method_not_allowed", "OPTIONS is not allowed.")
+
         def do_GET(self) -> None:
+            if not self._check_host():
+                return
             path = self.path.split("?", 1)[0]
+
+            if path == "/api/action/history":
+                if not self._check_token():
+                    return
+                self._send_json(200, {"history": action_engine.history(50)})
+                return
+
+            if path in ("/api/action/preview", "/api/action/apply", "/api/action/undo"):
+                self._send_err(405, "method_not_allowed", "Use POST for action endpoints.")
+                return
 
             if path.startswith("/static/"):
                 asset = resolve_static_asset(path)
@@ -175,17 +289,89 @@ def make_handler():
 
             if path == "/api/refresh":
                 payload = collectors.build_dashboard_payload()
+                update_payload_cache(payload)
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self._send(200, "application/json; charset=utf-8", body)
                 return
 
             if path in ("/", "/index.html", "/agy_dashboard.html", "/skills_explorer.html"):
                 payload = collectors.build_dashboard_payload()
-                page = render_page(payload, inline=False).encode("utf-8")
+                update_payload_cache(payload)
+                page = render_page(payload, inline=False, token=expected_token).encode("utf-8")
                 self._send(200, "text/html; charset=utf-8", page)
                 return
 
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
+
+        def do_POST(self) -> None:
+            if not self._check_host():
+                return
+
+            path = self.path.split("?", 1)[0]
+            if path not in ("/api/action/preview", "/api/action/apply", "/api/action/undo"):
+                self._send_err(404, "not_found", "Unknown POST endpoint.")
+                return
+
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin not in allowed_origins:
+                self._send_err(403, "bad_origin", "Invalid or missing Origin header.")
+                return
+
+            ctype = (self.headers.get("Content-Type") or "").strip().lower()
+            if not ctype.startswith("application/json"):
+                self._send_err(415, "unsupported_media_type", "Content-Type must be application/json.")
+                return
+
+            raw_len = self.headers.get("Content-Length")
+            try:
+                content_len = int(raw_len) if raw_len is not None else -1
+            except ValueError:
+                content_len = -1
+            if content_len < 0:
+                self._send_err(400, "bad_content_length", "Valid Content-Length header required.")
+                return
+            if content_len > MAX_ACTION_BODY_BYTES:
+                self._send_err(413, "payload_too_large", f"Request body exceeds {MAX_ACTION_BODY_BYTES} bytes.")
+                return
+
+            if not self._check_token():
+                return
+
+            raw_body = self.rfile.read(content_len)
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self._send_err(400, "bad_json", "Request body must be valid UTF-8 JSON.")
+                return
+            if not isinstance(body, dict):
+                self._send_err(400, "bad_json", "Request JSON must be an object.")
+                return
+
+            try:
+                if path == "/api/action/preview":
+                    act = body.get("action")
+                    params = body.get("params")
+                    if not isinstance(act, str) or not isinstance(params, dict):
+                        self._send_err(400, "invalid_params", "Preview requires 'action' string and 'params' object.")
+                        return
+                    res = action_engine.preview(act, params)
+                    self._send_json(200, res)
+                elif path == "/api/action/apply":
+                    pid = body.get("preview_id")
+                    if not isinstance(pid, str):
+                        self._send_err(400, "invalid_params", "Apply requires 'preview_id' string.")
+                        return
+                    res = action_engine.apply(pid)
+                    self._send_json(200, res)
+                else:
+                    aid = body.get("action_id")
+                    if not isinstance(aid, str):
+                        self._send_err(400, "invalid_params", "Undo requires 'action_id' string.")
+                        return
+                    res = action_engine.undo(aid)
+                    self._send_json(200, res)
+            except actions.ActionError as exc:
+                self._send_err(exc.status, exc.code, exc.message)
 
     return DashboardHandler
 
@@ -200,17 +386,18 @@ def main() -> int:
 
     if args.snapshot or not args.serve:
         payload = collectors.build_dashboard_payload()
-        SNAPSHOT_PATH.write_text(render_page(payload, inline=True), encoding="utf-8")
+        SNAPSHOT_PATH.write_text(render_page(payload, inline=True, token=""), encoding="utf-8")
         print(f"Snapshot written: {SNAPSHOT_PATH} ({SNAPSHOT_PATH.stat().st_size / 1024:.1f} KB)")
         if args.open and not args.serve:
             webbrowser.open(SNAPSHOT_PATH.resolve().as_uri())
 
     if args.serve:
+        launch_token = secrets.token_urlsafe(32)
         url = f"http://127.0.0.1:{args.port}/"
         print(f"AGY Dashboard v3 live at {url} (Press Ctrl+C to stop)")
         if args.open:
             webbrowser.open(url)
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler())
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(port=args.port, token=launch_token))
         try:
             server.serve_forever()
         except KeyboardInterrupt:

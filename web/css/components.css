@@ -1047,3 +1047,85 @@
   opacity: 1;
   transform: translateY(0);
 }
+
+.toast-undo {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--accent-border);
+}
+
+.toast-undo[hidden] {
+  display: none !important;
+}
+
+/* Diff Modal, Calibration Form & Audit History Drawer (v3.1) */
+.diff-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.diff-line {
+  padding: 1px 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-muted);
+  border-left: 3px solid transparent;
+}
+
+.diff-file {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.diff-hunk {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+}
+
+.diff-add {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-left-color: var(--ok);
+}
+
+.diff-del {
+  color: var(--crit);
+  background: var(--crit-soft);
+  border-left-color: var(--crit);
+}
+
+.diff-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.history-entry {
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}

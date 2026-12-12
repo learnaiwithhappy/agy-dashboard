@@ -117,13 +117,17 @@ class StaticServerAndBundleTests(unittest.TestCase):
         self.assertEqual(code, 404)
 
     def test_snapshot_inline_mode_bundles_css_and_js(self) -> None:
-        snap = agy_dashboard.render_page(FAKE_PAYLOAD, inline=True)
+        snap = agy_dashboard.render_page(FAKE_PAYLOAD, inline=True, token="secret-live-token-never-in-snapshot")
         self.assertNotIn('href="/static/', snap)
         self.assertNotIn('src="/static/', snap)
         self.assertNotIn("__DATA_JSON__", snap)
+        self.assertNotIn("__AGY_TOKEN__", snap)
+        self.assertNotIn("secret-live-token-never-in-snapshot", snap)
+        self.assertIn('<meta name="agy-action-token" content=""', snap)
         self.assertIn("--accent: #6366F1", snap)
         self.assertIn("function renderHome", snap)
         self.assertIn("function renderSkills", snap)
+        self.assertIn("function actionsEnabled", snap)
         self.assertNotRegex(snap, r"(?m)^\s*import\s+.*from\s+['\"]")
         self.assertNotRegex(snap, r"(?m)^\s*export\s+(function|const|let|async)")
 

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="agy-action-token" content="__AGY_TOKEN__" />
   <title>AGY Dashboard v3 — AI Habit Coach &amp; Telemetry</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="stylesheet" href="/static/css/tokens.css" />
@@ -31,6 +32,7 @@
         <button type="button" class="btn btn-primary" id="refreshBtn" title="Refresh local transcripts and git health now">Refresh</button>
         <button type="button" class="btn btn-toggle" id="autoRefreshBtn" aria-pressed="true" title="Automatically poll local stats every 30 seconds">Auto 30s: ON</button>
         <button type="button" class="btn btn-toggle" id="streamSafeBtn" aria-pressed="false" title="Mask local paths, prompt titles, and repo names for screen sharing">Stream-Safe: OFF</button>
+        <button type="button" class="btn" id="historyBtn" aria-haspopup="dialog" aria-controls="historyDrawer" title="View applied local edits and 1-click Undo">History</button>
         <button type="button" class="btn" id="glossaryBtn" aria-haspopup="dialog" aria-controls="glossaryDrawer" title="Plain-English AI glossary">Glossary ?</button>
         <button type="button" class="btn" id="themeBtn" title="Switch between Obsidian Dark and Cool Paper Light themes">Light Theme</button>
         <button type="button" class="btn btn-toggle" id="proModeBtn" aria-pressed="false" title="Show advanced Repos and MCP &amp; Plugins tabs">Pro Mode: OFF</button>
@@ -136,11 +138,109 @@
     </aside>
   </div>
 
+  <!-- Action Diff Preview & Confirm Modal (v3.1) -->
+  <div class="overlay-backdrop" id="actionDiffModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
+      <div class="panel-head">
+        <div>
+          <h2 id="diffModalTitle" style="font-size:18px;">Review Local File Change</h2>
+          <div class="meter-caption mono" id="diffTargetLabel" style="margin-top:4px;"></div>
+        </div>
+        <button type="button" class="btn btn-sm" id="diffCloseBtn" aria-label="Cancel and close preview">✕ Close</button>
+      </div>
+      <p id="diffSummaryText" class="so-what" style="margin-top:10px;"></p>
+      <div id="diffWarningsBox" class="stack-sm" style="margin-bottom:10px;" hidden></div>
+      <div class="diff-box" id="diffLinesBox" aria-label="Unified diff preview"></div>
+      <div class="action-foot" style="justify-content:flex-end;margin-top:16px;">
+        <button type="button" class="btn" id="diffCancelBtn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="diffApplyBtn">Confirm &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quota Calibration Modal (v3.1) -->
+  <div class="overlay-backdrop" id="calibrateModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="calibrateModalTitle" style="max-width:540px;">
+      <div class="panel-head">
+        <div>
+          <h2 id="calibrateModalTitle" style="font-size:18px;">Calibrate Estimated Quota Ceiling</h2>
+          <p class="so-what" style="margin-bottom:0;">Match dashboard estimates to your real <code>/usage</code> readout in Antigravity.</p>
+        </div>
+        <button type="button" class="btn btn-sm" id="calCloseBtn" aria-label="Close calibration modal">✕ Close</button>
+      </div>
+
+      <div class="stack-sm" style="margin-top:14px;">
+        <div class="form-row">
+          <label class="facet-heading" for="calPoolSelect">Quota Pool</label>
+          <select id="calPoolSelect" class="input-field">
+            <option value="gemini">Gemini Pool (credits)</option>
+            <option value="claude">Claude / GPT Pool (estimated tokens)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="facet-heading" for="calWindowSelect">Rolling Window</label>
+          <select id="calWindowSelect" class="input-field">
+            <option value="5h">5-Hour Burst Window</option>
+            <option value="24h">24-Hour Daily Window</option>
+            <option value="7d">7-Day Weekly Window</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="facet-heading" for="calMethodSelect">Calibration Method</label>
+          <select id="calMethodSelect" class="input-field">
+            <option value="calibrate">Calculate from AGY /usage %</option>
+            <option value="custom">Enter custom estimated ceiling</option>
+            <option value="reset">Reset pool to default</option>
+          </select>
+        </div>
+        <div id="calPctGroup" class="form-row">
+          <label class="facet-heading" for="calPctInput">What does AGY <code>/usage</code> show?</label>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="number" id="calPctInput" class="input-field" min="1" max="99" step="0.1" value="50" style="width:110px;" />
+            <select id="calPctTypeSelect" class="input-field">
+              <option value="used">% Used</option>
+              <option value="remaining">% Remaining (as in /usage)</option>
+            </select>
+          </div>
+        </div>
+        <div id="calCustomGroup" class="form-row" hidden>
+          <label class="facet-heading" id="calCustomLabel" for="calCustomInput">Custom ceiling (credits)</label>
+          <input type="number" id="calCustomInput" class="input-field" min="1" max="10000000" step="any" value="22.03" />
+        </div>
+        <div class="session-callout" id="calLiveEstimate" style="font-size:13px;"></div>
+      </div>
+
+      <div class="action-foot" style="justify-content:flex-end;margin-top:16px;">
+        <button type="button" class="btn" id="calCancelBtn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="calPreviewBtn">Preview Diff →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Action Audit History Drawer (v3.1) -->
+  <div class="drawer-backdrop" id="historyDrawer" hidden>
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="historyDrawerTitle">
+      <div class="panel-head">
+        <div>
+          <h2 id="historyDrawerTitle" style="font-size:18px;">Action History &amp; Undo</h2>
+          <p class="so-what" style="margin-bottom:0;">Backups are saved before every edit to <code>~/.agy-dashboard/backups/</code>.</p>
+        </div>
+        <button type="button" class="btn btn-sm" id="historyCloseBtn" aria-label="Close action history">✕ Close</button>
+      </div>
+      <div id="historyDrawerList" class="stack-sm"></div>
+    </aside>
+  </div>
+
   <!-- Floating ⓘ Metric Tooltip -->
   <div class="tooltip-pop" id="metricTooltip" role="tooltip" hidden></div>
 
-  <!-- Live Toast -->
+  <!-- Live Toast + 8-Second Undo Toast -->
   <div class="toast-live" id="toastBox" role="status" aria-live="polite"></div>
+  <div class="toast-live toast-undo" id="undoToastBox" role="status" aria-live="polite" hidden>
+    <span id="undoToastMsg"></span>
+    <button type="button" class="btn btn-sm" id="undoToastBtn">Undo</button>
+    <button type="button" class="btn btn-sm" id="undoToastDismissBtn" aria-label="Dismiss undo notification">✕</button>
+  </div>
 
   <!-- Server Payload Bootstrap (CSP-safe non-executable JSON script block) -->
   <script id="agy-initial-data" type="application/json">__DATA_JSON__</script>

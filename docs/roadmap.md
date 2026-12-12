@@ -27,10 +27,10 @@ Every widget passes the **"So what?" test**:
 - **Modular Zero-Build Front-End**: Split monolithic `template.html` into `web/index.html`, `web/css/*.css`, and `web/js/*.js` with CSP-hardened `/static/*` serving and single-file `--snapshot` export.
 - **CVD-Safe Accessibility (`DESIGN.md`)**: Decoupled Electric Indigo interactive CTAs from health statuses (`✓` Cyan-Teal, `▲` Bright Gold, `◆` Vermilion-Rose) and added `70%`/`85%` threshold ticks on all meters.
 
-### 🔜 v3.1 — Safe Local Write Backend & Quota Calibration
-- Loopback-only `POST /api/action/{preview,apply,undo}` protected by per-launch `X-AGY-Token` + `Origin`/`Host` validation.
-- Allowlist: append rule to `GEMINI.md`, toggle skills via `skills-disabled/`, and manage `~/.agy-dashboard/` state with diff preview, `.bak` backups, and 1-click Undo.
-- Plan presets (AI Pro / Ultra / Custom) + interactive **Calibrate** modal.
+### ✅ v3.1 — Safe Local Write Backend & Quota Calibration (Built)
+- Loopback-only `POST /api/action/{preview,apply,undo}` and `GET /api/action/history` protected by per-launch `X-AGY-Token`, strict `Origin` + `Host` allowlisting, JSON-only validation, and `OPTIONS` rejection (zero CORS headers).
+- Allowlist: append rule to `GEMINI.md` (`Apply to GEMINI.md` diff modal), toggle Personal/Community Pack skills via `skills-disabled/` (backend + tests), and manage `~/.agy-dashboard/quota_config.json` with `.bak` backups and 1-click Undo.
+- `calibrated-default` + `custom` quota presets plus interactive **Calibrate** modal (`/usage` % used or remaining → estimated ceiling) and parallel `claude_windows` tracking (all figures labelled *estimated*).
 
 ### 🔜 v3.2 — Coach Brain, Tool Habits, Tip of the Day & Subagent Trace
 - **AI Habits Score (0–100)** across 4 pillars (*Efficiency, Context Hygiene, Model Fit, Skill Reach*).
